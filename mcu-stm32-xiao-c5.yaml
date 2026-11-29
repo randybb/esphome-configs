@@ -1,0 +1,13 @@
+---
+# Hardware: Seeed XIAO STM32C5 #1, CANopen node 0x20 (see common/xiao_stm32c5_canopen.yaml); its LED is light
+# entity 1 (0x2011:1 / 0x2012:1), the server for mcu-stm32-xiao-c5-sdo-client.yaml (esphome#22410 test)
+# USB serial: 3838333031365105001F005D (TinyUF2: 5D001F000551363130333838)
+substitutions:
+  node_id: "0x20"
+
+esphome:
+  name: mcu-stm32-xiao-c5
+  friendly_name: XIAO STM32C5
+
+packages:
+  node: !include common/xiao_stm32c5_canopen.yaml
