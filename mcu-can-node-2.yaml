@@ -1,6 +1,7 @@
 ---
 # Hardware: ESP32 DevKit
 # Pinout:
+#   GPIO2                              -> LED (switch gpio, on-board blue LED)
 #   GPIO17                             -> i2c (i2c sda)
 #   GPIO18                             -> i2c (i2c scl)
 #   GPIO19                             -> as3935_i2c (as3935_i2c irq_pin)
@@ -145,3 +146,9 @@ sensor:
 #     canopen: DEBUG
 #     can_driver: DEBUG
 #     timer_driver: DEBUG
+
+switch:
+  - platform: gpio
+    name: LED
+    id: blue_led
+    pin: 2
