@@ -910,6 +910,11 @@ st25r_i2c:
         id: nfc_tag
         state: ""
 
+# the StackChan base right under the Core spoils the WiFi link (ping 160-250 ms, stuttering audio,
+# m5stack/StackChan#119); 11 dB brings it to ~20 ms. A ~1 cm gap from the base fixes it fully.
+wifi:
+  output_power: 11dB
+
 api:
   actions:
     - action: stackchan_say
