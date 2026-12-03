@@ -103,6 +103,13 @@ modem:
   init_at:
     - AT+CPSI=60        # URC +CPSI every 60 s, for the operator
     - AT+CGNSSINFO=30   # URC +CGNSSINFO every 30 s while GNSS runs; dev has no GNSS sensors
+    # GPS + GLONASS + Galileo (mask: 1 GLONASS, 2 BeiDou, 4 Galileo, 8 QZSS; GPS always on; was 15),
+    # DPO (power saving) kept. LE11B04SIM7600M21-A doesn't count Galileo in +CGNSSINFO
+    - AT+CGNSSMODE=5,1
+    # gpsOne XTRA: orbits from the net, kept in the modem's flash, so a fix in seconds after a power
+    # cycle (every ESP reset cycles the modem). Downloaded by the modem itself when expired (+CGPSXD: 0 = done)
+    - AT+CGPSXE=1
+    - AT+CGPSXDAUTO=1
   on_connect:
     # Survives an ESP reboot without a modem power cycle; the modem answers ERROR if GNSS already runs
     - if:
