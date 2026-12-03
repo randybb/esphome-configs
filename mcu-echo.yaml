@@ -77,13 +77,6 @@ binary_sensor:
           id: media_out
 
 light:
-  # - platform: neopixelbus
-  #   type: GRB
-  #   pin: 27
-  #   variant: WS2812
-  #   num_leds: 1
-  #   name: On-Board LED"
-  #   id: neo_buildin
   - platform: rgb
     name: Light
     id: led_light

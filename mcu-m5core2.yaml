@@ -127,14 +127,9 @@ mlx90640:
 
 api:
   # status page until Home Assistant connects (log viewers don't subscribe to states)
-  on_client_connected:
-    - delay: 2s
-    - if:
-        condition:
-          api.connected:
-            state_subscription_only: true
-        then:
-          - lvgl.page.show: {id: main_page, lvgl_id: lvgl_main}
+  # Home Assistant has subscribed and received every state
+  on_client_synced:
+    - lvgl.page.show: {id: main_page, lvgl_id: lvgl_main}
   on_client_disconnected:
     - if:
         condition:

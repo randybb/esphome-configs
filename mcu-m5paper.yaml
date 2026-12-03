@@ -124,28 +124,15 @@ wifi:
           - component.update: m5paper_display
 
 api:
-  # status screen until Home Assistant connects (log viewers don't subscribe to states)
-  on_client_connected:
-    - delay: 2s
-    - if:
-        condition:
-          api.connected:
-            state_subscription_only: true
-        then:
-          - lambda: id(show_status) = false;
+  # status screen until Home Assistant has subscribed and received every state (log viewers don't subscribe)
+  on_client_synced:
+    - lambda: id(show_status) = false;
     - if:
         condition:
           lambda: return !id(calendar_page);
         then:
           - component.update: m5paper_display
-    # outside the battery cycle (power button, USB) WiFi is up anyway: always refresh
-    - if:
-        condition:
-          and:
-            - lambda: return !id(calendar_page);
-            - api.connected:
-                state_subscription_only: true
-        then:
+          # outside the battery cycle (power button, USB) WiFi is up anyway: always refresh
           - script.execute: fetch_events
   on_client_disconnected:
     - if:

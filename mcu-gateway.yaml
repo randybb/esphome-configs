@@ -49,10 +49,6 @@ esp32:
       sram1_as_iram: true
 
 external_components:
-  # Ethernet LLDP 802.1AB transmitter
-  # - source: github://pr#11760
-  #   components: [ethernet]
-  #   refresh: 1h
   - source: github://pr#2112
     components: ["m5stack_4relay"]
     refresh: 1h
@@ -66,44 +62,6 @@ i2c:
   sda: 13
   scl: 16
   scan: true
-
-# ethernet:
-#   lldp:
-#     # Enable LLDP transmission
-#     #enabled: true
-#     # Optional: override default port
-#     port: eth
-#     # Optional: override default system name
-#     system_name: mcu-${device}
-#     # Optional: override default system description
-#     system_description: ${comment}
-#     # Optional: override default "fast mode" burst packet count
-#     tx_fast_count: 4
-#     # Optional: override default LLDP frame transmission interval
-#     tx_interval: 30
-#     # Optional: override default hold count, used in conjuction with tx_interval to calculate overall TTL
-#     tx_hold: 4
-
-# ethernet:
-#   type: LAN8720
-#   mdc_pin: 23
-#   mdio_pin: 18
-#   clk_mode: GPIO17_OUT
-#   phy_addr: 0
-#   power_pin: 12
-# use_address: 10.17.240.245
-
-# # Optional manual IP
-# manual_ip:
-#   static_ip: 10.17.240.254
-#   gateway: 10.17.240.1
-#   subnet: 255.255.255.0
-
-
-# ethernet:
-# use_address: 10.17.241.254
-# use_address: 10.17.241.98
-# use_address: mcu-gateway.local
 
 uart:
   id: uart_modbus
