@@ -34,6 +34,11 @@ esp32:
       flash_chip: gd
     type: esp-idf
 
+# iBeacon on air from boot without the empty standard advertisement every 10 s
+external_components:
+  - source: github://randybb/esphome-components
+    components: [esp32_ble]
+
 packages:
   common: !include common/common.yaml
   ipv6_only: !include common/ipv6_only.yaml
@@ -107,8 +112,20 @@ globals:
 
 esp32_ble_tracker:
   id: ${device}_ble_tracker
+  # window 160/320 ms (default 30): hears the vehicle beacons sooner, half the airtime stays for Wi-Fi
   scan_parameters:
     duration: 1min
+    interval: 320ms
+    window: 160ms
+    active: false
+
+# home beacon: the vehicles light their LED while they see it
+esp32_ble_beacon:
+  type: iBeacon
+  uuid: !secret ble_beacon_gate_uuid
+  min_interval: 1s
+  max_interval: 1s
+  tx_power: 9dBm
 
 binary_sensor:
   - platform: ble_presence

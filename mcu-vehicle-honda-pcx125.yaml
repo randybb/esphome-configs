@@ -22,3 +22,4 @@ esp32_ble_beacon:
   uuid: !secret ble_beacon_honda_uuid
   major: !secret ble_beacon_honda_major
   minor: !secret ble_beacon_honda_minor
+  tx_power: 9dBm

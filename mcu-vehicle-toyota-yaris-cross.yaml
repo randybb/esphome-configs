@@ -22,3 +22,4 @@ esp32_ble_beacon:
   uuid: !secret ble_beacon_toyota_yaris_uuid
   major: !secret ble_beacon_toyota_yaris_major
   minor: !secret ble_beacon_toyota_yaris_minor
+  tx_power: 9dBm
