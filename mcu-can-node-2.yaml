@@ -28,9 +28,8 @@ esp32:
     type: esp-idf
 
 external_components:
-  - source: github://mrk-its/esphome-canopen@dev
-    refresh: 1h
-  - source: github://mrk-its/esphome-canbus-udp-multicast@dev
+  - source: github://mrk-its/esphome-canopen@canopen_entities
+    components: [canopen_entities]
     refresh: 1h
 
 packages:
@@ -48,6 +47,8 @@ canopen:
   id: can_open
   canbus_id: can_bus
   node_id: 2
+
+canopen_entities:
   entities:
     - index: 1
       id: light1
