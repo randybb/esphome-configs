@@ -79,6 +79,10 @@ external_components:
   - source: github://randybb/esphome-components
     components: [m5stack_keyboard]
     refresh: 1h
+  # TEMP: esphome#23831 (OTA over CANopen, CiA 302-3); drop once merged
+  - source: github://pr#23831
+    components: [canopen]
+    refresh: 1h
 
 packages:
   common: !include common/common.yaml
@@ -87,6 +91,11 @@ packages:
     file: common/status_led.yaml
     vars:
       light_id: status_frame
+
+logger:
+  logs:
+    # canbus logs every frame at DEBUG, which slows the loop during SDO block transfers
+    canbus: INFO
 
 i2c:
   - id: i2c_grove
@@ -105,6 +114,8 @@ canbus:
     tx_pin: 5
     can_id: 3
     bit_rate: 500kbps
+    # IDF default is 5 frames; an SDO block (16 segments in ~8 ms) overflowed it (EMCY 0x8110, partial block acks)
+    rx_queue_len: 32
 
 canopen:
   - id: can_open
@@ -149,6 +160,10 @@ script:
             return;
           uint8_t d[5] = {0, 0, 0, 0, (uint8_t) (millis() / 100)};
           id(pkp).send_frame(0x195, d, sizeof(d));
+
+ota:
+  - platform: canopen
+    canopen_id: can_open
 
 # CardKB sends only the press (Shift/Sym/Fn resolved in the CardKB): a consumer reacts to a change of key_count
 # and reads the key from key_code (both in the same frame), or watches key_event alone (count % 255 << 8 | key)

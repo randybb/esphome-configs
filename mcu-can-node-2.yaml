@@ -35,6 +35,11 @@ external_components:
 packages:
   common: !include common/common.yaml
 
+logger:
+  logs:
+    # canbus logs every frame at DEBUG, which slows the loop during SDO block transfers
+    canbus: INFO
+
 canbus:
   - platform: esp32_can
     id: can_bus
@@ -42,6 +47,8 @@ canbus:
     tx_pin: 23
     can_id: 2
     bit_rate: 500kbps
+    # IDF default is 5 frames; an SDO block (16 segments in ~8 ms) overflowed it (EMCY 0x8110, partial block acks)
+    rx_queue_len: 32
 
 canopen:
   id: can_open
