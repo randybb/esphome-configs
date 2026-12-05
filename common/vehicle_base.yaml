@@ -26,10 +26,6 @@ esp32:
     type: esp-idf
 
 # iBeacon on air from boot without the empty standard advertisement every 10 s
-external_components:
-  - source: github://randybb/esphome-components
-    components: [esp32_ble]
-
 packages:
   wifi: !include wifi.yaml
 
