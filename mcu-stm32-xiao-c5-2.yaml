@@ -1,0 +1,227 @@
+---
+# Hardware: Seeed XIAO STM32C5 #2, CANopen node 0x21 (see common/xiao_stm32c5_canopen.yaml)
+# USB serial: 38383330313651050045004F
+# GNSS + magnetometer module (u-blox 6 NEO-6M + HMC5883L 0x1E):
+#   D6/D7 (usart1, PA9 TX -> module RX, PA10 RX <- module TX), 9600 baud
+#   D4/D5 (i2c1, PB7 SDA, PB6 SCL) -> HMC5883L (i2c2 = on-board IMU)
+# Seeed Grove IMU 9DOF on the same i2c1: ICM20600 0x69 (icm20600), AK09918 0x0C (ak09918)
+substitutions:
+  node_id: "0x21"
+
+esphome:
+  name: mcu-stm32-xiao-c5-2
+  friendly_name: XIAO STM32C5 2
+
+packages:
+  node: !include common/xiao_stm32c5_canopen.yaml
+
+external_components:
+  # TEMP: esphome#23301 (geolocation hub + ubx) needs dev's sensor_schema(kind=...), which the zephyr fork lacks;
+  # .esphome/backport-geolocation is a copy of the PR at 9255a3936 with kind= replaced by unit_of_measurement.
+  # Switch back to github://pr#23301 once the fork is rebased.
+  - source:
+      type: local
+      path: .esphome/backport-geolocation/components
+    components: [geolocation, ubx]
+  - source: github://randybb/esphome-components
+    components: [icm20600, ak09918]
+    refresh: 1h
+
+i2c:
+  - id: i2c_mag
+    dts_node_override: i2c1
+
+uart:
+  - id: uart_gnss
+    port: "&usart1"
+    baud_rate: 9600
+
+# Grove IMU 9DOF: the same pitch/roll/temperature as the on-board IMU
+motion:
+  - platform: icm20600
+    id: grove_imu
+    i2c_id: i2c_mag
+    update_interval: 200ms
+
+geolocation:
+  - platform: ubx
+    id: gnss_receiver
+    uart_id: uart_gnss
+    update_interval: 1s
+
+sensor:
+  - platform: hmc5883l
+    i2c_id: i2c_mag
+    address: 0x1E
+    update_interval: 5s
+    field_strength_x:
+      id: mag_x
+      name: Field Strength X
+    field_strength_y:
+      id: mag_y
+      name: Field Strength Y
+    field_strength_z:
+      id: mag_z
+      name: Field Strength Z
+    heading:
+      id: mag_heading
+      name: Heading
+      filters:
+        # ESPHome's heading is atan2(-x, y), -180..180; the CANopen entity encodes 0..360 (negatives would clip to 0)
+        - lambda: 'return x < 0 ? x + 360 : x;'
+  - platform: icm20600
+    id: grove_imu_temp
+    name: Grove IMU Temperature
+  - platform: motion
+    motion_id: grove_imu
+    id: grove_pitch
+    type: pitch
+    name: Grove Pitch
+  - platform: motion
+    motion_id: grove_imu
+    id: grove_roll
+    type: roll
+    name: Grove Roll
+  - platform: ak09918
+    i2c_id: i2c_mag
+    update_interval: 1s
+    field_strength_x:
+      id: grove_mag_x
+      name: Grove Field Strength X
+    field_strength_y:
+      id: grove_mag_y
+      name: Grove Field Strength Y
+    field_strength_z:
+      id: grove_mag_z
+      name: Grove Field Strength Z
+    heading:
+      id: grove_mag_heading
+      name: Grove Heading
+      filters:
+        - lambda: 'return x < 0 ? x + 360 : x;'
+  - platform: geolocation
+    type: latitude
+    id: gnss_latitude
+    name: Latitude
+  - platform: geolocation
+    type: longitude
+    id: gnss_longitude
+    name: Longitude
+  - platform: geolocation
+    type: altitude
+    id: gnss_altitude
+    name: Altitude
+  - platform: geolocation
+    type: speed
+    id: gnss_speed
+    name: Speed
+  - platform: geolocation
+    type: satellites
+    id: gnss_satellites
+    name: Satellites
+  - platform: geolocation
+    type: hdop
+    id: gnss_hdop
+    name: HDOP
+
+canopen_entities:
+  entities:
+    # float32 (size 4): ~0.5 m at this latitude
+    - id: gnss_latitude
+      index: 6
+      tpdo: 2
+    - id: gnss_longitude
+      index: 7
+      tpdo: 2
+    - id: gnss_altitude
+      index: 8
+      tpdo: 3
+      size: 2
+      min_value: -500
+      max_value: 9000
+    - id: gnss_speed
+      index: 9
+      tpdo: 3
+      size: 2
+      min_value: 0
+      max_value: 300
+    - id: gnss_hdop
+      index: 10
+      tpdo: 3
+      size: 2
+      min_value: 0
+      max_value: 50
+    - id: gnss_satellites
+      index: 11
+      tpdo: 3
+      size: 1
+      min_value: 0
+      max_value: 255
+    # HMC5883L, uint16 scaled: ~0.006 µT / ~0.0055°
+    - id: mag_x
+      index: 12
+      tpdo: 4
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: mag_y
+      index: 13
+      tpdo: 4
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: mag_z
+      index: 14
+      tpdo: 4
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: mag_heading
+      index: 15
+      tpdo: 4
+      size: 2
+      min_value: 0
+      max_value: 360
+    # Grove IMU 9DOF: ICM20600 pitch/roll/temperature in TPDO 5 (0x321), AK09918 in TPDO 6 (0x421), as above
+    - id: grove_pitch
+      index: 18
+      tpdo: 5
+      size: 2
+      min_value: -180
+      max_value: 180
+    - id: grove_roll
+      index: 19
+      tpdo: 5
+      size: 2
+      min_value: -180
+      max_value: 180
+    - id: grove_imu_temp
+      index: 20
+      tpdo: 5
+      size: 2
+      min_value: -40
+      max_value: 125
+    - id: grove_mag_x
+      index: 21
+      tpdo: 6
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: grove_mag_y
+      index: 22
+      tpdo: 6
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: grove_mag_z
+      index: 23
+      tpdo: 6
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: grove_mag_heading
+      index: 24
+      tpdo: 6
+      size: 2
+      min_value: 0
+      max_value: 360
