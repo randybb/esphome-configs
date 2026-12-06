@@ -1,0 +1,33 @@
+---
+# Garmin Panel bus node row (Settings page): state dot, name with node id, state
+# vars: row, col, name, nid, state, dot, state_color
+obj:
+  grid_cell_row_pos: ${row}
+  grid_cell_column_pos: ${col}
+  grid_cell_x_align: STRETCH
+  grid_cell_y_align: STRETCH
+  border_side: [BOTTOM]
+  border_width: 1
+  border_color: ${c_track}
+  layout:
+    type: flex
+    flex_flow: row
+    flex_align_cross: center
+    pad_column: 8
+  widgets:
+    - obj:
+        width: 10
+        height: 10
+        radius: 5
+        bg_color: ${dot}
+        bg_opa: COVER
+    - label:
+        flex_grow: 1
+        long_mode: DOT
+        recolor: true
+        text_font: font_sub
+        text: "${name} #9A9CA3 ${nid}#"
+    - label:
+        text_font: font_sub
+        text_color: ${state_color}
+        text: "${state}"

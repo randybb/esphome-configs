@@ -1,0 +1,34 @@
+---
+# Garmin Panel load row (Power page): name, current as a bar (relative to the largest), current
+# vars: name, pct (bar width, e.g. 45%), amps
+obj:
+  width: 100%
+  height: 28
+  layout:
+    type: flex
+    flex_flow: row
+    flex_align_cross: center
+    pad_column: 10
+  widgets:
+    - label:
+        width: 110
+        long_mode: DOT
+        text: "${name}"
+    - obj:
+        flex_grow: 1
+        height: 10
+        radius: 5
+        clip_corner: true
+        bg_color: ${c_track}
+        bg_opa: COVER
+        widgets:
+          - obj:
+              width: ${pct}
+              height: 100%
+              bg_color: ${c_accent}
+              bg_opa: COVER
+    - label:
+        width: 70
+        text_align: RIGHT
+        text_font: font_name
+        text: "${amps} A"

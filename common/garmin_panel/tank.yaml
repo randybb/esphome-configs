@@ -1,0 +1,97 @@
+---
+# Garmin Panel tank card (Tanks page): vertical level bar with the alarm line, level, amount, note, alarm
+# vars: col, name, pct, level (bar px of 248), alarm_y (alarm line px from the bottom), color (bar), value_color,
+#       amount, size, note, alarm
+obj:
+  grid_cell_row_pos: 0
+  grid_cell_column_pos: ${col}
+  grid_cell_x_align: STRETCH
+  grid_cell_y_align: STRETCH
+  bg_color: ${c_bar}
+  bg_opa: COVER
+  radius: 10
+  pad_top: 12
+  pad_bottom: 12
+  pad_left: 14
+  pad_right: 14
+  widgets:
+    - label:
+        text_font: font_name
+        text: "${name}"
+    - obj:
+        y: 34
+        width: 34
+        height: 248
+        radius: 6
+        clip_corner: true
+        bg_color: ${c_track}
+        bg_opa: COVER
+        widgets:
+          - obj:
+              align: BOTTOM_MID
+              width: 100%
+              height: ${level}
+              bg_color: ${color}
+              bg_opa: COVER
+          - obj:
+              align: BOTTOM_MID
+              y: -${alarm_y}
+              width: 100%
+              height: 2
+              bg_color: ${c_fg}
+              bg_opa: 60%
+    - obj:
+        x: 46
+        y: 34
+        width: 118
+        height: 248
+        layout:
+          type: flex
+          flex_flow: column
+          flex_align_main: space_between
+        widgets:
+          - obj:
+              width: SIZE_CONTENT
+              height: SIZE_CONTENT
+              layout:
+                type: flex
+                flex_flow: row
+                flex_align_cross: end
+                pad_column: 4
+              widgets:
+                - label:
+                    text_font: font_big
+                    text_color: ${value_color}
+                    text: "${pct}"
+                - label:
+                    text_font: font_sub
+                    text_color: ${c_muted}
+                    pad_bottom: 6
+                    text: "%"
+          - obj:
+              width: 100%
+              height: SIZE_CONTENT
+              layout:
+                type: flex
+                flex_flow: column
+                pad_row: 6
+              widgets:
+                - label:
+                    width: 100%
+                    long_mode: WRAP
+                    recolor: true
+                    text_font: font_sub
+                    text_color: ${c_muted}
+                    text: "#FFFFFF ${amount}# of ${size}"
+                - label:
+                    width: 100%
+                    long_mode: WRAP
+                    text_font: font_sub
+                    text_color: ${c_muted}
+                    text: "${note}"
+                - label:
+                    width: 100%
+                    long_mode: WRAP
+                    text_font: font_sub
+                    text_color: ${c_muted}
+                    text: "alarm ${alarm}"

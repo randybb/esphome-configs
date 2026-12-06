@@ -88,40 +88,25 @@ substitutions:
   name: LVGL
   area: DEV
   comment: LVGL
-  # Pip-Boy palette
-  pip_green: "0x7DF59A"
-  pip_dim: "0x3B7A4E"
-  pip_line: "0x24432E"
-  pip_panel: "0x12261A"
-  pip_bg: "0x0A0F0B"
-  # tab bar: 4 tabs, bracket follows the active one
-  tab_w: "150"
-  tab_step: "190"
-  tab_x0: "44"
-  tab_x1: "234"
-  tab_x2: "424"
-  tab_x3: "614"
-  # MAP tab: centre and zoom of assets/images/pipboy_map.png, re-render it when changing:
-  #   python3 assets/images/make_map.py ${map_lat} ${map_lon} ${map_zoom} ${map_w} ${map_h} assets/images/pipboy_map.png
-  map_lat: "48.0538401"
-  map_lon: "17.3656273"
-  map_zoom: "14"
-  map_w: "768"
-  map_h: "316"
-  map_y: "104"
-  map_name: "KVETOSLAVOV"
+  # Garmin Panel "day" palette (maptool design, PanelGarmin)
+  c_bg: "0x000000"
+  c_bar: "0x1E1F22"
+  c_fg: "0xFFFFFF"
+  c_muted: "0x9A9CA3"
+  c_on: "0x1F3A1C"
+  c_accent: "0x4CC23C"
+  c_fault: "0xE8453A"
+  c_fault_bg: "0x3A1513"
+  c_scene: "0x1D3557"
+  c_pressed: "0x2F6FD6"  # also the open page's button in the status bar
+  c_warn: "0xF0A020"
+  c_track: "0x33353A"
 
 esphome:
   name: mcu-${device}
   friendly_name: ${name}
   area: ${area}
   comment: ${comment}
-  includes:
-    - common/nspanel_terminal/weather.h  # weather_icon()
-  on_boot:
-    - priority: -100
-      then:
-        - lvgl.page.show: status_page
 
 esp32:
   variant: esp32s3
@@ -147,18 +132,6 @@ packages:
   ipv6_only: !include common/ipv6_only.yaml
 
 api:
-  # status page until Home Assistant connects (log viewers don't subscribe to states)
-  # Home Assistant has subscribed and received every state
-  on_client_synced:
-    - lvgl.page.show: main_page
-  on_client_disconnected:
-    - if:
-        condition:
-          not:
-            api.connected:
-              state_subscription_only: true
-        then:
-          - lvgl.page.show: status_page
 
 # the USB port on this board is a CH340 on UART0, not the S3 USB-JTAG
 logger:
@@ -201,740 +174,733 @@ light:
     output: gpio_backlight_pwm
     restore_mode: ALWAYS_ON
 
-# Pip-Boy look (after the Fallout 4 Pip-Boy: tab bar with a bracket on the active tab, status bar at the bottom)
-#   STAT  weekday, date, weather, name day, clock
-#   DATA  weather from Home Assistant as a list
-#   MAP   map around home with Home Assistant persons
-#   SYS   status page (shown until Home Assistant connects)
-#   bottom bar: HP = WiFi signal, LEVEL = uptime days (bar: time of day), AP = free internal RAM
-sensor:
-  - platform: homeassistant
-    id: outside_temperature
-    entity_id: sensor.zigbee_outside_temperature
-    internal: true
-    on_value:
-      - script.execute: update_data
-  - platform: homeassistant
-    id: outside_humidity
-    entity_id: weather.outside
-    attribute: humidity
-    internal: true
-    on_value:
-      - script.execute: update_data
-  - platform: homeassistant
-    id: outside_pressure
-    entity_id: weather.outside
-    attribute: pressure
-    internal: true
-    on_value:
-      - script.execute: update_data
-  - platform: homeassistant
-    id: outside_wind
-    entity_id: weather.outside
-    attribute: wind_speed
-    internal: true
-    on_value:
-      - script.execute: update_data
-  # persons on the MAP tab
-  - platform: homeassistant
-    id: romanko_lat
-    entity_id: person.romanko
-    attribute: latitude
-    internal: true
-    on_value:
-      - script.execute: update_map
-  - platform: homeassistant
-    id: romanko_lon
-    entity_id: person.romanko
-    attribute: longitude
-    internal: true
-    on_value:
-      - script.execute: update_map
-  - platform: homeassistant
-    id: janko_lat
-    entity_id: person.janko
-    attribute: latitude
-    internal: true
-    on_value:
-      - script.execute: update_map
-  - platform: homeassistant
-    id: janko_lon
-    entity_id: person.janko
-    attribute: longitude
-    internal: true
-    on_value:
-      - script.execute: update_map
-
-text_sensor:
-  - platform: homeassistant
-    id: weather_state
-    entity_id: weather.outside
-    internal: true
-    on_value:
-      - script.execute: update_data
-  - platform: homeassistant
-    id: nameday
-    entity_id: sensor.nameday_sk
-    internal: true
-    on_value:
-      - lvgl.label.update:
-          id: nameday_label
-          text: !lambda 'return "MENINY: " + x;'
-
+# Garmin Panel demo (maptool design), enlarged for the 4.3" panel:
+#   two switch pages (4×3 tiles, swipe between them, dots show which), Power, Tanks and Settings
+#   from the status bar buttons, back by the arrow or a swipe right.
+# Static demo: no controller behind it yet (CAN transceiver not connected), only the clock and the backlight slider are live.
 script:
-  - id: update_data
-    then:
-      - lambda: |-
-          auto num = [](sensor::Sensor *s, const char *fmt) {
-            return s->has_state() && !std::isnan(s->state) ? str_sprintf(fmt, s->state) : std::string("--");
-          };
-          const std::string cond = id(weather_state).has_state() ? id(weather_state).state : "";
-          std::string cond_up = cond.empty() ? "--" : cond;
-          for (auto &c : cond_up)
-            c = c == '-' ? ' ' : toupper(c);
-          const std::string temp = num(id(outside_temperature), "%.1f°C");
-          // STAT
-          lv_label_set_text(id(stat_icon), weather_icon(cond));
-          lv_label_set_text(id(stat_temp), temp.c_str());
-          // DATA
-          lv_label_set_text(id(row_temp_val), temp.c_str());
-          lv_label_set_text(id(row_cond_val), cond_up.c_str());
-          lv_label_set_text(id(row_hum_val), num(id(outside_humidity), "%.0f %%").c_str());
-          lv_label_set_text(id(row_press_val), num(id(outside_pressure), "%.0f hPa").c_str());
-          lv_label_set_text(id(row_wind_val), num(id(outside_wind), "%.0f km/h").c_str());
-
-  # DATA: highlight the touched row like the Pip-Boy cursor
-  - id: select_row
+  # status bar and page dots for the open page: 0, 1 switches, 2 power, 3 tanks, 4 settings
+  - id: set_nav
     parameters:
-      row: int
+      page: int
     then:
       - lambda: |-
-          lv_obj_t *const rows[] = {id(row_temp), id(row_cond), id(row_hum), id(row_press), id(row_wind)};
-          lv_obj_t *const marks[] = {id(row_temp_mark), id(row_cond_mark), id(row_hum_mark), id(row_press_mark),
-                                     id(row_wind_mark)};
-          for (int i = 0; i < 5; i++) {
-            lv_obj_set_style_bg_opa(rows[i], i == row ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-            if (i == row)
-              lv_obj_remove_flag(marks[i], LV_OBJ_FLAG_HIDDEN);
+          auto color = [](lv_obj_t *o, uint32_t c) { lv_obj_set_style_bg_color(o, lv_color_hex(c), LV_PART_MAIN); };
+          auto hide = [](lv_obj_t *o, bool h) {
+            if (h)
+              lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
             else
-              lv_obj_add_flag(marks[i], LV_OBJ_FLAG_HIDDEN);
-          }
-
-  - id: update_map
-    then:
-      - lambda: |-
-          // Web Mercator, same projection as the map tiles
-          static const double N = 256.0 * (1 << ${map_zoom});
-          auto wx = [](double lon) { return (lon + 180) / 360 * N; };
-          auto wy = [](double lat) { return (1 - std::asinh(std::tan(lat * M_PI / 180)) / M_PI) / 2 * N; };
-          auto place = [&](lv_obj_t *marker, sensor::Sensor *lat, sensor::Sensor *lon) {
-            if (lat->has_state() && lon->has_state() && !std::isnan(lat->state) && !std::isnan(lon->state)) {
-              // map image is ${map_w}x${map_h} at 16,${map_y}; the marker ring (14x14) is at the container's edge
-              const int x = ${map_w} / 2 + (int) (wx(lon->state) - wx(${map_lon}));
-              const int y = ${map_h} / 2 + (int) (wy(lat->state) - wy(${map_lat}));
-              if (x >= 0 && x < ${map_w} && y >= 0 && y < ${map_h}) {
-                lv_obj_update_layout(marker);
-                const bool right = lv_obj_get_style_flex_flow(marker, LV_PART_MAIN) == LV_FLEX_FLOW_ROW_REVERSE;
-                lv_obj_set_pos(marker, 16 + (right ? x + 7 - lv_obj_get_width(marker) : x - 7),
-                               ${map_y} + y - lv_obj_get_height(marker) / 2);
-                lv_obj_remove_flag(marker, LV_OBJ_FLAG_HIDDEN);
-                return;
-              }
-            }
-            lv_obj_add_flag(marker, LV_OBJ_FLAG_HIDDEN);  // unknown or off the map
+              lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
           };
-          place(id(marker_romanko), id(romanko_lat), id(romanko_lon));
-          place(id(marker_janko), id(janko_lat), id(janko_lon));
-
-  - id: update_stat
-    then:
-      - lambda: |-
-          const bool wifi_ok = wifi::global_wifi_component->is_connected();
-          const int rssi = wifi_ok ? wifi::global_wifi_component->wifi_rssi() : -100;
-          const int hp = std::clamp(2 * (rssi + 100), 0, 100);
-          lv_label_set_text(id(hp_label), str_sprintf("HP %d/100", hp).c_str());
-
-          const uint32_t up = millis() / 1000;
-          lv_label_set_text(id(level_label), str_sprintf("LEVEL %u", up / 86400 + 1).c_str());
-          lv_bar_set_value(id(xp_bar), (up % 86400) * 100 / 86400, LV_ANIM_OFF);
-
-          const size_t total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
-          const int ap = total ? heap_caps_get_free_size(MALLOC_CAP_INTERNAL) * 100 / total : 0;
-          lv_label_set_text(id(ap_label), str_sprintf("AP %d/100", ap).c_str());
-
-  - id: update_clock
-    then:
-      - lambda: |-
-          auto now = id(ha_time).now();
-          if (!now.is_valid())
-            return;
-          auto upper = [](std::string s) {
-            for (auto &c : s)
-              c = toupper(c);
-            return s;
-          };
-          lv_label_set_text(id(clock_label), now.strftime("%H\n%M").c_str());
-          lv_label_set_text(id(weekday_label), upper(now.strftime("%A")).c_str());
-          lv_label_set_text(id(date_label), upper(now.strftime("%b %d %Y")).c_str());
-
-  - id: update_status
-    then:
-      - lambda: |-
-          // same colors as the other status screens: ok green, waiting orange, details gray
-          static const uint32_t OK = 0x4DD966, WAIT = 0xFFB300;
-          auto set = [](lv_obj_t *label, const std::string &text, uint32_t color) {
-            lv_label_set_text(label, text.c_str());
-            lv_obj_set_style_text_color(label, lv_color_hex(color), LV_PART_MAIN);
-          };
-
-          const bool wifi_ok = wifi::global_wifi_component->is_connected();
-          set(id(status_wifi),
-              wifi_ok ? str_sprintf("WiFi: connected  (%d dBm)", wifi::global_wifi_component->wifi_rssi())
-                      : std::string("WiFi: connecting..."),
-              wifi_ok ? OK : WAIT);
-
-          // IPv6 first (skip link-local), then IPv4
-          std::string ips;
-          if (wifi_ok) {
-            char buf[network::IP_ADDRESS_BUFFER_SIZE];
-            for (bool v6 : {true, false}) {
-              for (auto &ip : wifi::global_wifi_component->get_ip_addresses()) {
-                if (!ip.is_set() || ip.is_ip6() != v6)
-                  continue;
-                ip.str_to(buf);
-                if (v6 && strncmp(buf, "fe80", 4) == 0)
-                  continue;
-                if (!ips.empty())
-                  ips += "\n";
-                ips += buf;
-              }
-            }
-          }
-          lv_label_set_text(id(status_ips), ips.c_str());
-          if (ips.empty())
-            lv_obj_add_flag(id(status_ips), LV_OBJ_FLAG_HIDDEN);
-          else
-            lv_obj_remove_flag(id(status_ips), LV_OBJ_FLAG_HIDDEN);
-
-          const bool api_ok = api::global_api_server->is_connected();
-          set(id(status_ha), api_ok ? "Home Assistant: connected" : "Home Assistant: waiting...",
-              api_ok ? OK : WAIT);
-
-          const uint32_t up = millis() / 1000;
-          lv_label_set_text(id(status_footer),
-                            str_sprintf("ESPHome %s  ·  up %ud %02u:%02u:%02u", ESPHOME_VERSION, up / 86400,
-                                        (up / 3600) % 24, (up / 60) % 60, up % 60).c_str());
-
-  # move the bracket to the active tab, dim the others; called from each page's on_load, so it also
-  # follows pages shown from code (API connect/disconnect)
-  - id: select_tab
-    parameters:
-      tab: int
-    then:
-      - lambda: |-
-          lv_obj_t *const labels[] = {id(tab_stat_label), id(tab_data_label), id(tab_map_label), id(tab_sys_label)};
-          for (int i = 0; i < 4; i++)
-            lv_obj_set_style_text_color(labels[i], lv_color_hex(i == tab ? ${pip_green} : ${pip_dim}), LV_PART_MAIN);
-          lv_obj_set_x(id(tab_bracket), ${tab_x0} + tab * ${tab_step});
-          // no status bar on SYS, its page needs the room
-          if (tab == 3)
-            lv_obj_add_flag(id(bottom_bar), LV_OBJ_FLAG_HIDDEN);
-          else
-            lv_obj_remove_flag(id(bottom_bar), LV_OBJ_FLAG_HIDDEN);
+          const bool switches = page < 2;
+          color(id(btn_power), page == 2 ? ${c_pressed} : ${c_bar});
+          color(id(btn_tanks), page == 3 ? ${c_pressed} : ${c_bar});
+          color(id(btn_settings), page == 4 ? ${c_pressed} : ${c_bar});
+          hide(id(btn_back), switches);
+          hide(id(ctl_label), !switches);
+          hide(id(page_dots), !switches);
+          color(id(dot_1), page == 0 ? ${c_fg} : ${c_bar});
+          color(id(dot_2), page == 1 ? ${c_fg} : ${c_bar});
 
 interval:
-  - interval: 1s
+  - interval: 10s
     then:
-      - if:
-          condition:
-            lvgl.page.is_showing: main_page
-          then:
-            - script.execute: update_clock
-      - if:
-          condition:
-            lvgl.page.is_showing: status_page
-          then:
-            - script.execute: update_status
-          else:
-            - script.execute: update_stat
-
-image:
-  - platform: file
-    file: assets/images/made-for-esphome-white-on-black.svg
-    id: esphome_logo
-    resize: 300x88
-    type: RGB565
-    transparency: alpha_channel
-  - platform: file
-    file: assets/images/pipboy_map.png
-    id: pipboy_map
-    type: RGB565
+      - lvgl.label.update:
+          id: clock_label
+          text:
+            time_format: "%H:%M"
+            time: ha_time
 
 font:
-  - file: "gfonts://Roboto Mono@500"
-    id: font_clock
-    size: 124
-    glyphs: "0123456789-"
-  - file: "gfonts://Roboto Mono@500"
-    id: font_tab
-    size: 30
-    glyphs: "ADMPSTY"
-  - file: "gfonts://Roboto Mono"
-    id: font_big
-    size: 40
-    glyphs: "°-"
-    glyphsets: [GF_Latin_Kernel]
-  - file: "gfonts://Roboto Mono"
-    id: font_pip
-    size: 24
-    glyphs: "°·"
-    glyphsets: [GF_Latin_Core]
-    ignore_missing_glyphs: true  # only combining marks (U+0302…), Slovak uses precomposed letters
-  - file: "gfonts://Roboto Mono"
-    id: font_small
-    size: 18
-    glyphs: "©"
-    glyphsets: [GF_Latin_Kernel]
-  - file:
-      type: web
-      url: https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf
-    id: font_weather
-    size: 72
-    glyphs:
-      - "\U000F0594"  # mdi:weather-night
-      - "\U000F0599"  # mdi:weather-sunny
-      - "\U000F0595"  # mdi:weather-partly-cloudy
-      - "\U000F0590"  # mdi:weather-cloudy
-      - "\U000F0591"  # mdi:weather-fog
-      - "\U000F0597"  # mdi:weather-rainy
-      - "\U000F0596"  # mdi:weather-pouring
-      - "\U000F0598"  # mdi:weather-snowy
-      - "\U000F067F"  # mdi:weather-snowy-rainy
-      - "\U000F0592"  # mdi:weather-hail
-      - "\U000F0593"  # mdi:weather-lightning
-      - "\U000F067E"  # mdi:weather-lightning-rainy
-      - "\U000F059D"  # mdi:weather-windy
-      - "\U000F059E"  # mdi:weather-windy-variant
-      - "\U000F05D6"  # mdi:alert-circle-outline
-  - file: "gfonts://Roboto"
-    id: font_title
-    size: 40
-  - file: "gfonts://Roboto"
-    id: font_status
-    size: 26
+  - file: "gfonts://Roboto@700"
+    id: font_name
+    size: 22
     glyphs: "·"
     glyphsets: [GF_Latin_Kernel]
+  - file: "gfonts://Roboto"
+    id: font_sub
+    size: 17
+    glyphs: "·°−"
+    glyphsets: [GF_Latin_Kernel]
+  - file: "gfonts://Roboto"
+    id: font_text
+    size: 20
+    glyphsets: [GF_Latin_Kernel]
+  - file: "gfonts://Roboto@500"
+    id: font_unit
+    size: 17
+    glyphs: " .0123456789AV−"
+  - file: "gfonts://Roboto@700"
+    id: font_key
+    size: 14
+    glyphs: "K0123456789"
+  - file: "gfonts://Roboto@700"
+    id: font_volt
+    size: 30
+    glyphs: ".−0123456789"
+  - file: "gfonts://Roboto@700"
+    id: font_mid
+    size: 22
+    glyphs: " %:-0123456789"
+  - file: "gfonts://Roboto@700"
+    id: font_big
+    size: 44
+    glyphs: ".−0123456789"
+  - file: "gfonts://Roboto@700"
+    id: font_huge
+    size: 64
+    glyphs: "0123456789"
+  - file: assets/fonts/materialdesignicons-webfont.ttf
+    id: font_icon
+    size: 40
+    glyphs:
+      - "\U000F0336"  # mdi:lightbulb-outline
+      - "\U000F0594"  # mdi:weather-night
+      - "\U000F1B88"  # mdi:awning-outline
+      - "\U000F0E95"  # mdi:circle-double
+      - "\U000F07D6"  # mdi:led-strip
+      - "\U000F058F"  # mdi:water-pump
+      - "\U000F0238"  # mdi:fire
+      - "\U000F0210"  # mdi:fan
+      - "\U000F028F"  # mdi:fridge-outline
+      - "\U000F0BEA"  # mdi:alarm-light-outline
+      - "\U000F0F92"  # mdi:water-boiler
+      - "\U000F0241"  # mdi:flash
+      - "\U000F11F0"  # mdi:usb-port
+      - "\U000F029A"  # mdi:gauge
+      - "\U000F0508"  # mdi:tent
+      - "\U000F0425"  # mdi:power
+      - "\U000F08BB"  # mdi:cog-outline
+      - "\U000F004D"  # mdi:arrow-left
+      - "\U000F0599"  # mdi:weather-sunny
+      - "\U000F01FB"  # mdi:engine-outline
 
 lvgl:
   log_level: WARN
   color_depth: 16
-  bg_color: ${pip_bg}
-  text_color: ${pip_green}
-  text_font: font_pip
+  bg_color: ${c_bg}
+  text_color: ${c_fg}
+  text_font: font_text
   theme:
-    # plain boxes: layout containers, markers and bars set only what they need
     obj:
       bg_opa: TRANSP
       border_width: 0
       radius: 0
       pad_all: 0
-      text_color: ${pip_green}  # the default theme sets a dark text color that labels inherit
+      text_color: ${c_fg}
     button:
-      bg_opa: TRANSP
+      bg_color: ${c_bar}
+      bg_opa: COVER
       border_width: 0
       shadow_width: 0
-      radius: 0
+      radius: 10
+      pad_all: 0
+      text_color: ${c_fg}
       pressed:
-        bg_opa: TRANSP
+        bg_color: ${c_pressed}
   top_layer:
     widgets:
-      # tab bar: rule with end ticks, the bracket covers the rule under the active tab
+      # status bar: power, tanks, controller + clock, settings
       - obj:
-          x: 16
-          y: 56
-          width: 768
-          height: 2
-          bg_color: ${pip_green}
-          bg_opa: COVER
-      - obj:
-          x: 16
-          y: 56
-          width: 2
-          height: 10
-          bg_color: ${pip_green}
-          bg_opa: COVER
-      - obj:
-          x: 782
-          y: 56
-          width: 2
-          height: 10
-          bg_color: ${pip_green}
-          bg_opa: COVER
-      - obj:
-          id: tab_bracket
-          x: ${tab_x0}
-          y: 12
-          width: ${tab_w}
-          height: 46
-          border_side: [LEFT, RIGHT]
-          border_width: 2
-          border_color: ${pip_green}
-          bg_color: ${pip_bg}
-          bg_opa: COVER
-          widgets:
-            - obj:
-                align: TOP_LEFT
-                width: 14
-                height: 2
-                bg_color: ${pip_green}
-                bg_opa: COVER
-            - obj:
-                align: TOP_RIGHT
-                width: 14
-                height: 2
-                bg_color: ${pip_green}
-                bg_opa: COVER
-      - button:
-          x: ${tab_x0}
-          y: 12
-          width: ${tab_w}
-          height: 44
-          on_press:
-            - lvgl.page.show: main_page
-          widgets:
-            - label:
-                id: tab_stat_label
-                align: CENTER
-                text_font: font_tab
-                text: "STAT"
-      - button:
-          x: ${tab_x1}
-          y: 12
-          width: ${tab_w}
-          height: 44
-          on_press:
-            - lvgl.page.show: data_page
-          widgets:
-            - label:
-                id: tab_data_label
-                align: CENTER
-                text_font: font_tab
-                text_color: ${pip_dim}
-                text: "DATA"
-      - button:
-          x: ${tab_x2}
-          y: 12
-          width: ${tab_w}
-          height: 44
-          on_press:
-            - lvgl.page.show: map_page
-          widgets:
-            - label:
-                id: tab_map_label
-                align: CENTER
-                text_font: font_tab
-                text_color: ${pip_dim}
-                text: "MAP"
-      - button:
-          x: ${tab_x3}
-          y: 12
-          width: ${tab_w}
-          height: 44
-          on_press:
-            - lvgl.page.show: status_page
-          widgets:
-            - label:
-                id: tab_sys_label
-                align: CENTER
-                text_font: font_tab
-                text_color: ${pip_dim}
-                text: "SYS"
-      # status bar: HP | LEVEL [xp] | AP
-      - obj:
-          id: bottom_bar
-          x: 16
-          y: 432
-          width: 768
-          height: 40
-          pad_left: 14
-          pad_right: 14
-          bg_color: ${pip_panel}
-          bg_opa: COVER
+          x: 6
+          y: 6
+          width: 788
+          height: 60
           layout:
             type: flex
             flex_flow: row
-            flex_align_main: SPACE_BETWEEN
-            flex_align_cross: center
+            pad_column: 6
           widgets:
-            - label:
-                id: hp_label
-                text: "HP"
-            - obj:
+            - button:
+                id: btn_back
+                hidden: true
+                width: 64
+                height: 100%
+                on_click:
+                  - lvgl.page.show:
+                      id: main_page
+                      animation: MOVE_RIGHT
+                      time: 200ms
+                widgets:
+                  - label:
+                      align: CENTER
+                      text_font: font_icon
+                      text: "\U000F004D"
+            - button:
+                id: btn_power
+                height: 100%
                 width: SIZE_CONTENT
-                height: SIZE_CONTENT
+                pad_left: 14
+                pad_right: 14
+                on_click:
+                  - lvgl.page.show: power_page
                 layout:
                   type: flex
                   flex_flow: row
                   flex_align_cross: center
-                  pad_column: 14
+                  pad_column: 12
+                widgets:
+                  - obj:
+                      width: SIZE_CONTENT
+                      height: SIZE_CONTENT
+                      layout:
+                        type: flex
+                        flex_flow: row
+                        flex_align_cross: end
+                        pad_column: 3
+                      widgets:
+                        - label:
+                            text_font: font_volt
+                            text: "13.2"
+                        - label:
+                            text_font: font_unit
+                            text_color: ${c_muted}
+                            pad_bottom: 3
+                            text: "V"
+                  - obj:
+                      width: SIZE_CONTENT
+                      height: SIZE_CONTENT
+                      layout:
+                        type: flex
+                        flex_flow: row
+                        flex_align_cross: center
+                        pad_column: 6
+                      widgets:
+                        - obj:
+                            width: 38
+                            height: 18
+                            border_width: 2
+                            border_color: ${c_muted}
+                            radius: 3
+                            pad_all: 2
+                            widgets:
+                              - obj:
+                                  width: 82%
+                                  height: 100%
+                                  radius: 1
+                                  bg_color: ${c_accent}
+                                  bg_opa: COVER
+                        - label:
+                            text_font: font_mid
+                            text: "82 %"
+                  - label:
+                      text_font: font_unit
+                      text_color: ${c_muted}
+                      text: "−4.1 A"
+            - button:
+                id: btn_tanks
+                height: 100%
+                width: SIZE_CONTENT
+                pad_left: 14
+                pad_right: 14
+                on_click:
+                  - lvgl.page.show: tanks_page
+                layout:
+                  type: flex
+                  flex_flow: row
+                  flex_align_cross: center
+                  pad_column: 4
                 widgets:
                   - label:
-                      id: level_label
-                      text: "LEVEL"
-                  - bar:
-                      id: xp_bar
-                      width: 140
-                      height: 18
-                      min_value: 0
-                      max_value: 100
-                      radius: 0
-                      pad_all: 3
-                      border_width: 2
-                      border_color: ${pip_green}
-                      bg_opa: TRANSP
-                      indicator:
-                        radius: 0
-                        bg_color: ${pip_green}
-            - label:
-                id: ap_label
-                text: "AP"
+                      text: "Fresh"
+                  - label:
+                      text_font: font_name
+                      pad_right: 8
+                      text: "64 %"
+                  - label:
+                      text: "Grey"
+                  - label:
+                      text_font: font_name
+                      text: "30 %"
+            - obj:
+                flex_grow: 1
+                height: 100%
+                radius: 10
+                bg_color: ${c_bar}
+                bg_opa: COVER
+                pad_right: 14
+                layout:
+                  type: flex
+                  flex_flow: row
+                  flex_align_main: end
+                  flex_align_cross: center
+                  pad_column: 6
+                widgets:
+                  - obj:
+                      width: 8
+                      height: 8
+                      radius: 4
+                      bg_color: ${c_accent}
+                      bg_opa: COVER
+                  # hidden on Power/Tanks/Settings to make room for the back button
+                  - label:
+                      id: ctl_label
+                      text_font: font_sub
+                      text_color: ${c_muted}
+                      pad_right: 8
+                      text: "maptool"
+                  - label:
+                      id: clock_label
+                      text_font: font_mid
+                      text: "--:--"
+            - button:
+                id: btn_settings
+                width: 64
+                height: 100%
+                on_click:
+                  - lvgl.page.show: settings_page
+                widgets:
+                  - label:
+                      align: CENTER
+                      text_font: font_icon
+                      text: "\U000F08BB"
+      # page indicator: one dot per switch page, the active one lit
+      - obj:
+          id: page_dots
+          align: BOTTOM_MID
+          y: -2
+          width: SIZE_CONTENT
+          height: SIZE_CONTENT
+          layout:
+            type: flex
+            flex_flow: row
+            pad_column: 10
+          widgets:
+            - obj:
+                id: dot_1
+                width: 8
+                height: 8
+                radius: 4
+                bg_color: ${c_fg}
+                bg_opa: COVER
+            - obj:
+                id: dot_2
+                width: 8
+                height: 8
+                radius: 4
+                bg_color: ${c_bar}
+                bg_opa: COVER
   pages:
-    # STAT: weekday, date, weather, name day | clock
     - id: main_page
       on_load:
-        - script.execute:
-            id: select_tab
-            tab: 0
-        - script.execute: update_clock
-        - script.execute: update_data
+        - script.execute: {id: set_nav, page: 0}
+      # swipe between the switch pages, the status bar stays (top layer)
+      on_swipe_left:
+        - lvgl.page.show: {id: switches_2, animation: MOVE_LEFT, time: 200ms}
       widgets:
-        - label:
-            align: TOP_MID
-            y: 68
-            text: "STATUS"
-        - label:
-            id: weekday_label
-            x: 40
-            y: 108
-            pad_left: 8
-            pad_right: 8
-            bg_color: ${pip_green}
-            bg_opa: COVER
-            text_color: ${pip_bg}
-            text_font: font_big
-            text: "--"
-        - label:
-            id: date_label
-            x: 40
-            y: 164
-            text_font: font_big
-            text: ""
-        - label:
-            id: stat_icon
-            x: 36
-            y: 222
-            text_font: font_weather
-            text: ""
-        - label:
-            id: stat_temp
-            x: 124
-            y: 236
-            text_font: font_big
-            text: "--"
-        - label:
-            id: nameday_label
-            x: 40
-            y: 320
-            width: 380
-            long_mode: WRAP
-            text_color: ${pip_dim}
-            text: ""
+        # 4 × 3 switches; every output is the controller's, a tap is a request
         - obj:
-            x: 470
-            y: 104
-            width: 290
-            height: 316
-            border_width: 3
-            border_color: ${pip_green}
-            widgets:
-              - label:
-                  id: clock_label
-                  align: CENTER
-                  text_font: font_clock
-                  text_align: CENTER
-                  text_line_space: -16
-                  text: "--\n--"
-
-    # DATA: weather from Home Assistant as a Pip-Boy list
-    - id: data_page
-      on_load:
-        - script.execute:
-            id: select_tab
-            tab: 1
-        - script.execute: update_data
-      widgets:
-        - label:
-            align: TOP_MID
-            y: 68
-            text: "WEATHER"
-        - label:
-            x: 16
-            y: 106
-            width: 758
-            text_align: RIGHT
-            text_font: font_small
-            text_color: ${pip_dim}
-            text: "VALUE"
-        - obj:
-            x: 16
-            y: 130
-            width: 768
-            height: SIZE_CONTENT
+            x: 6
+            y: 72
+            width: 788
+            height: 390
             layout:
-              type: flex
-              flex_flow: column
+              type: GRID
+              grid_rows: [FR(1), FR(1), FR(1)]
+              grid_columns: [FR(1), FR(1), FR(1), FR(1)]
+              pad_row: 6
+              pad_column: 6
             widgets:
-              - !include {file: common/pipboy_row.yaml, vars: {row: row_temp, name: TEMPERATURE, idx: 0}}
-              - !include {file: common/pipboy_row.yaml, vars: {row: row_cond, name: CONDITIONS, idx: 1}}
-              - !include {file: common/pipboy_row.yaml, vars: {row: row_hum, name: HUMIDITY, idx: 2}}
-              - !include {file: common/pipboy_row.yaml, vars: {row: row_press, name: PRESSURE, idx: 3}}
-              - !include {file: common/pipboy_row.yaml, vars: {row: row_wind, name: WIND, idx: 4}}
-
-    # MAP: baked map (no images over the native API), live person markers
-    - id: map_page
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 0, icon: "\U000F0336", name: Interior, state: "On · 40 %", key: "K1", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 1, icon: "\U000F0336", name: Reading L, state: "Off", key: "", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 2, icon: "\U000F0594", name: Blackout, state: "Off", key: "K8", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 3, icon: "\U000F1B88", name: Awning, state: "Off · Blackout", key: "", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 50%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 0, icon: "\U000F0E95", name: Rock lights, state: "Off", key: "K2", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 1, icon: "\U000F07D6", name: Light bar, state: "Off · needs ign.", key: "K3", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 50%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 2, icon: "\U000F058F", name: Water pump, state: "On", key: "", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 3, icon: "\U000F0238", name: Heater, state: "Fault · no flame", key: "", bg: "${c_fault_bg}", ic: "${c_fault}", sub: "${c_fault}", mark: "${c_fault}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 2, col: 0, icon: "\U000F0210", name: Fan, state: "On · 2", key: "", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 2, col: 1, icon: "\U000F028F", name: Fridge, state: "On · 2.0 A", key: "", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 2, col: 2, icon: "\U000F0508", name: "Scene: Camp", state: "6 outputs", key: "", bg: "${c_scene}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_scene}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 2, col: 3, icon: "\U000F0425", name: All off, state: "Exterior", key: "", bg: "${c_scene}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_scene}", opa: 100%}}
+    - id: switches_2
       on_load:
-        - script.execute:
-            id: select_tab
-            tab: 2
-        - script.execute: update_map
+        - script.execute: {id: set_nav, page: 1}
+      on_swipe_right:
+        - lvgl.page.show: {id: main_page, animation: MOVE_RIGHT, time: 200ms}
       widgets:
-        - label:
-            align: TOP_MID
-            y: 68
-            text: "LOCAL MAP"
-        - image:
-            src: pipboy_map
-            x: 16
-            y: ${map_y}
-        # home: square in a square, centre of the map
+        # 4 × 3 switches; every output is the controller's, a tap is a request
         - obj:
-            x: 391  # 16 + map_w / 2 - 9
-            y: 253  # map_y + map_h / 2 - 9
-            width: 18
-            height: 18
-            border_width: 2
-            border_color: ${pip_green}
+            x: 6
+            y: 72
+            width: 788
+            height: 390
+            layout:
+              type: GRID
+              grid_rows: [FR(1), FR(1), FR(1)]
+              grid_columns: [FR(1), FR(1), FR(1), FR(1)]
+              pad_row: 6
+              pad_column: 6
+            widgets:
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 0, icon: "\U000F0336", name: Reading R, state: "On · 70 %", key: "", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 1, icon: "\U000F0336", name: Kitchen, state: "Off", key: "", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 2, icon: "\U000F0336", name: Work rear, state: "On · off 23:40", key: "", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 0, col: 3, icon: "\U000F0BEA", name: Beacon, state: "Off", key: "K4", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 0, icon: "\U000F0F92", name: Boiler, state: "Off", key: "", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 1, icon: "\U000F0241", name: Inverter, state: "Off · confirm", key: "", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 2, icon: "\U000F11F0", name: USB, state: "On · 0.4 A", key: "", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}", opa: 100%}}
+              - !include {file: common/garmin_panel/tile.yaml, vars: {row: 1, col: 3, icon: "\U000F029A", name: Compressor, state: "Off · needs eng.", key: "K5", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}", opa: 50%}}
+
+    # Power: house battery, charging sources, the loads drawing most now
+    - id: power_page
+      on_load:
+        - script.execute: {id: set_nav, page: 2}
+      on_swipe_right:
+        - lvgl.page.show: {id: main_page, animation: MOVE_RIGHT, time: 200ms}
+      widgets:
+        - obj:
+            x: 6
+            y: 72
+            width: 788
+            height: 402
+            layout:
+              type: GRID
+              grid_rows: [FR(1), FR(1)]
+              grid_columns: [FR(115), FR(100), FR(100)]
+              pad_row: 6
+              pad_column: 6
             widgets:
               - obj:
-                  align: CENTER
-                  width: 6
-                  height: 6
-                  bg_color: ${pip_green}
+                  grid_cell_row_pos: 0
+                  grid_cell_row_span: 2
+                  grid_cell_column_pos: 0
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  bg_color: ${c_bar}
                   bg_opa: COVER
-        # ring + name; the second one has the name on the left so both stay readable at home
-        - obj:
-            id: marker_romanko
-            hidden: true
-            width: SIZE_CONTENT
-            height: SIZE_CONTENT
-            layout:
-              type: flex
-              flex_flow: ROW
-              flex_align_cross: center
-              pad_column: 6
-            widgets:
+                  radius: 10
+                  pad_all: 14
+                  layout:
+                    type: flex
+                    flex_flow: column
+                    pad_row: 6
+                  widgets:
+                    - label:
+                        text_font: font_name
+                        text: "House battery"
+                    - label:
+                        text_font: font_sub
+                        text_color: ${c_muted}
+                        text: "LiFePO4 · 200 Ah"
+                    - obj:
+                        width: SIZE_CONTENT
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: row
+                          flex_align_cross: end
+                          pad_column: 6
+                        widgets:
+                          - label:
+                              text_font: font_huge
+                              text: "82"
+                          - label:
+                              text_font: font_name
+                              text_color: ${c_muted}
+                              pad_bottom: 10
+                              text: "%"
+                    - obj:
+                        width: 100%
+                        height: 14
+                        radius: 7
+                        clip_corner: true
+                        bg_color: ${c_track}
+                        bg_opa: COVER
+                        widgets:
+                          - obj:
+                              width: 82%
+                              height: 100%
+                              bg_color: ${c_accent}
+                              bg_opa: COVER
+                    - obj:
+                        width: 100%
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: row
+                        widgets:
+                          - obj:
+                              flex_grow: 1
+                              height: SIZE_CONTENT
+                              layout: {type: flex, flex_flow: column}
+                              widgets:
+                                - label: {text_font: font_volt, text: "13.2"}
+                                - label: {text_font: font_sub, text_color: "${c_muted}", text: "V"}
+                          - obj:
+                              flex_grow: 1
+                              height: SIZE_CONTENT
+                              layout: {type: flex, flex_flow: column}
+                              widgets:
+                                - label: {text_font: font_volt, text: "−4.1"}
+                                - label: {text_font: font_sub, text_color: "${c_muted}", text: "A"}
+                          - obj:
+                              flex_grow: 1
+                              height: SIZE_CONTENT
+                              layout: {type: flex, flex_flow: column}
+                              widgets:
+                                - label: {text_font: font_volt, text: "−54"}
+                                - label: {text_font: font_sub, text_color: "${c_muted}", text: "W"}
+                    - label:
+                        text: "Empty in ~1 day 16 h"
+                    # state of charge, last 24 h: 62 % at dawn, 95 % at 14:00, 82 % now
+                    - line:
+                        line_width: 2
+                        line_color: ${c_accent}
+                        points:
+                          - 0, 21
+                          - 64, 31
+                          - 85, 33
+                          - 170, 4
+                          - 213, 9
+                          - 255, 16
+                    - obj:
+                        width: 100%
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: row
+                          flex_align_main: space_between
+                        widgets:
+                          - label: {text_font: font_sub, text_color: "${c_muted}", text: "yesterday 22:00"}
+                          - label: {text_font: font_sub, text_color: "${c_muted}", text: "now"}
+              - !include {file: common/garmin_panel/source.yaml, vars: {col: 1, icon: "\U000F0599", name: Solar, value: "0", unit: W, note: "today 0.84 kWh · night"}}
+              - !include {file: common/garmin_panel/source.yaml, vars: {col: 2, icon: "\U000F01FB", name: Alternator, value: "0", unit: A, note: "engine off · DC-DC idle"}}
               - obj:
-                  width: 14
-                  height: 14
-                  radius: 7
-                  border_width: 2
-                  border_color: ${pip_green}
-              - label:
-                  text_font: font_small
-                  text: "Romanko"
-        - obj:
-            id: marker_janko
-            hidden: true
-            width: SIZE_CONTENT
-            height: SIZE_CONTENT
-            layout:
-              type: flex
-              flex_flow: ROW_REVERSE
-              flex_align_cross: center
-              pad_column: 6
-            widgets:
-              - obj:
-                  width: 14
-                  height: 14
-                  radius: 7
-                  border_width: 2
-                  border_color: ${pip_green}
-              - label:
-                  text_font: font_small
-                  text: "Janko"
-        - label:
-            x: 26
-            y: 392  # map_y + map_h - 28
-            text_font: font_small
-            text_color: ${pip_dim}
-            text: "© OpenStreetMap"
-        - label:
-            x: 16
-            y: 388
-            width: 758
-            text_align: RIGHT
-            text: "${map_name}"
+                  grid_cell_row_pos: 1
+                  grid_cell_column_pos: 1
+                  grid_cell_column_span: 2
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  bg_color: ${c_bar}
+                  bg_opa: COVER
+                  radius: 10
+                  pad_top: 8
+                  pad_bottom: 8
+                  pad_left: 14
+                  pad_right: 14
+                  layout:
+                    type: flex
+                    flex_flow: column
+                    pad_row: 3
+                  widgets:
+                    - obj:
+                        width: 100%
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: row
+                          flex_align_main: space_between
+                        widgets:
+                          - label: {text_font: font_sub, text_color: "${c_muted}", text: "Loads now"}
+                          - label: {text_font: font_sub, text_color: "${c_muted}", text: "shed below 12.0 V: inverter, boiler"}
+                    - !include {file: common/garmin_panel/load.yaml, vars: {name: Fridge, pct: 100%, amps: "2.0"}}
+                    - !include {file: common/garmin_panel/load.yaml, vars: {name: "Nodes, Pi", pct: 45%, amps: "0.9"}}
+                    - !include {file: common/garmin_panel/load.yaml, vars: {name: Interior, pct: 25%, amps: "0.5"}}
+                    - !include {file: common/garmin_panel/load.yaml, vars: {name: USB, pct: 20%, amps: "0.4"}}
+                    - !include {file: common/garmin_panel/load.yaml, vars: {name: Fan, pct: 15%, amps: "0.3"}}
 
-    # SYS: status (shown until Home Assistant connects)
-    - id: status_page
+    # Tanks: four levels with their alarm lines, the water switches under them
+    - id: tanks_page
       on_load:
-        - script.execute:
-            id: select_tab
-            tab: 3
-        - script.execute: update_status
+        - script.execute: {id: set_nav, page: 3}
+      on_swipe_right:
+        - lvgl.page.show: {id: main_page, animation: MOVE_RIGHT, time: 200ms}
       widgets:
-        - label:
-            align: TOP_MID
-            y: 68
-            text: "SYSTEM"
-        - image:
-            src: esphome_logo
-            align: TOP_MID
-            y: 104
-        - label:
-            align: TOP_MID
-            y: 196
-            text_font: font_title
-            text_color: 0xFFFFFF
-            text: "${name}"
         - obj:
-            id: status_lines
-            x: 60
-            y: 252
-            width: 700
-            height: SIZE_CONTENT
-            scrollbar_mode: "OFF"
+            x: 6
+            y: 72
+            width: 788
+            height: 402
             layout:
-              type: flex
-              flex_flow: column
-              pad_row: 8
+              type: GRID
+              grid_rows: [FR(1), 90]
+              grid_columns: [FR(1), FR(1), FR(1), FR(1)]
+              pad_row: 6
+              pad_column: 6
             widgets:
-              - label:
-                  id: status_wifi
-                  text_font: font_status
-                  text: ""
-              - label:
-                  id: status_ips
-                  text_font: font_status
-                  text_color: 0x8C8C8C
-                  pad_left: 30
-                  text: ""
-              - label:
-                  id: status_ha
-                  text_font: font_status
-                  text: ""
-              - label:
-                  id: status_footer
-                  text_font: font_status
-                  text_color: 0x8C8C8C
-                  text: ""
+              # level and alarm line in px of the 248 px bar
+              - !include {file: common/garmin_panel/tank.yaml, vars: {col: 0, name: Fresh water, pct: "64", level: 159, alarm_y: 37, color: "${c_accent}", value_color: "${c_fg}", amount: "58 L", size: "90 L", note: "~2 days at 26 L/day", alarm: "under 15 %"}}
+              - !include {file: common/garmin_panel/tank.yaml, vars: {col: 1, name: Grey water, pct: "30", level: 74, alarm_y: 211, color: "${c_accent}", value_color: "${c_fg}", amount: "13.5 L", size: "45 L", note: "~3 days to full", alarm: "over 85 %"}}
+              - !include {file: common/garmin_panel/tank.yaml, vars: {col: 2, name: Cassette, pct: "72", level: 179, alarm_y: 198, color: "${c_warn}", value_color: "${c_warn}", amount: "12.2 L", size: "17 L", note: "empty tomorrow", alarm: "over 80 %"}}
+              - !include {file: common/garmin_panel/tank.yaml, vars: {col: 3, name: LPG, pct: "41", level: 102, alarm_y: 25, color: "${c_accent}", value_color: "${c_fg}", amount: "4.5 kg", size: "11 kg", note: "~9 days at today's use", alarm: "under 10 %"}}
+              - !include {file: common/garmin_panel/quick.yaml, vars: {col: 0, icon: "\U000F058F", name: Water pump, state: "On", bg: "${c_on}", ic: "${c_accent}", sub: "${c_muted}", mark: "${c_accent}"}}
+              - !include {file: common/garmin_panel/quick.yaml, vars: {col: 1, icon: "\U000F0F92", name: Boiler, state: "Off", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}"}}
+              - !include {file: common/garmin_panel/quick.yaml, vars: {col: 2, icon: "\U000F0238", name: Heater, state: "Fault · no flame", bg: "${c_fault_bg}", ic: "${c_fault}", sub: "${c_fault}", mark: "${c_fault}"}}
+              - !include {file: common/garmin_panel/quick.yaml, vars: {col: 3, icon: "\U000F0599", name: Tank heating, state: "Auto · below 3 °C", bg: "${c_bar}", ic: "${c_muted}", sub: "${c_muted}", mark: "${c_bar}"}}
+
+    # Settings: screen (palette, backlight), modes, the nodes on the bus
+    - id: settings_page
+      on_load:
+        - script.execute: {id: set_nav, page: 4}
+      on_swipe_right:
+        - lvgl.page.show: {id: main_page, animation: MOVE_RIGHT, time: 200ms}
+      widgets:
+        - obj:
+            x: 6
+            y: 72
+            width: 788
+            height: 402
+            layout:
+              type: GRID
+              grid_rows: [210, FR(1)]
+              grid_columns: [FR(1), FR(1)]
+              pad_row: 6
+              pad_column: 6
+            widgets:
+              - obj:
+                  grid_cell_row_pos: 0
+                  grid_cell_column_pos: 0
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  bg_color: ${c_bar}
+                  bg_opa: COVER
+                  radius: 10
+                  pad_top: 12
+                  pad_bottom: 12
+                  pad_left: 14
+                  pad_right: 14
+                  layout:
+                    type: flex
+                    flex_flow: column
+                    pad_row: 10
+                  widgets:
+                    - label:
+                        text_font: font_name
+                        text: "Screen"
+                    - obj:
+                        width: 100%
+                        height: 48
+                        layout:
+                          type: flex
+                          flex_flow: row
+                          pad_column: 6
+                        widgets:
+                          - button: {flex_grow: 1, height: 100%, radius: 8, bg_color: "${c_track}", widgets: [label: {align: CENTER, text_font: font_name, text: "Auto"}]}
+                          - button: {flex_grow: 1, height: 100%, radius: 8, bg_color: "${c_pressed}", widgets: [label: {align: CENTER, text_font: font_name, text: "Day"}]}
+                          - button: {flex_grow: 1, height: 100%, radius: 8, bg_color: "${c_track}", widgets: [label: {align: CENTER, text_font: font_name, text: "Dusk"}]}
+                          - button: {flex_grow: 1, height: 100%, radius: 8, bg_color: "${c_track}", widgets: [label: {align: CENTER, text_font: font_name, text: "Night"}]}
+                    - obj:
+                        width: 100%
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: row
+                          flex_align_main: space_between
+                        widgets:
+                          - label:
+                              text: "Backlight"
+                          - label:
+                              id: backlight_label
+                              text_font: font_name
+                              text: "100 %"
+                    # live: drives the panel backlight
+                    - slider:
+                        width: 100%
+                        height: 12
+                        min_value: 5
+                        max_value: 100
+                        value: 100
+                        bg_color: ${c_track}
+                        bg_opa: COVER
+                        indicator:
+                          bg_color: ${c_accent}
+                        knob:
+                          bg_color: ${c_fg}
+                          pad_all: 8
+                        on_value:
+                          - lvgl.label.update:
+                              id: backlight_label
+                              text:
+                                format: "%d %%"
+                                args: ["(int) x"]
+                          - light.turn_on:
+                              id: back_light
+                              brightness: !lambda "return x / 100.0f;"
+                              transition_length: 0s
+              - obj:
+                  grid_cell_row_pos: 0
+                  grid_cell_column_pos: 1
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  bg_color: ${c_bar}
+                  bg_opa: COVER
+                  radius: 10
+                  pad_top: 12
+                  pad_bottom: 12
+                  pad_left: 14
+                  pad_right: 14
+                  layout:
+                    type: flex
+                    flex_flow: column
+                    pad_row: 8
+                  widgets:
+                    - label:
+                        text_font: font_name
+                        text: "Modes"
+                    - button:
+                        width: 100%
+                        height: 70
+                        radius: 8
+                        bg_color: ${c_scene}
+                        pad_left: 14
+                        pad_right: 14
+                        widgets:
+                          - label: {align: LEFT_MID, text_font: font_icon, text: "\U000F0594"}
+                          - label: {align: LEFT_MID, x: 52, y: -12, text_font: font_name, text: "Blackout"}
+                          - label: {align: LEFT_MID, x: 52, y: 14, width: 280, long_mode: DOT, text_font: font_sub, text_color: "${c_muted}", text: "keypads red, outside held off"}
+                    - button:
+                        width: 100%
+                        height: 70
+                        radius: 8
+                        bg_color: ${c_scene}
+                        pad_left: 14
+                        pad_right: 14
+                        widgets:
+                          - label: {align: LEFT_MID, text_font: font_icon, text: "\U000F0425"}
+                          - label: {align: LEFT_MID, x: 52, y: -12, text_font: font_name, text: "Sleep (Silent Watch)"}
+                          - label: {align: LEFT_MID, x: 52, y: 14, width: 280, long_mode: DOT, text_font: font_sub, text_color: "${c_muted}", text: "all off but fridge · key wakes"}
+              - obj:
+                  grid_cell_row_pos: 1
+                  grid_cell_column_pos: 0
+                  grid_cell_column_span: 2
+                  grid_cell_x_align: STRETCH
+                  grid_cell_y_align: STRETCH
+                  bg_color: ${c_bar}
+                  bg_opa: COVER
+                  radius: 10
+                  pad_top: 8
+                  pad_bottom: 8
+                  pad_left: 14
+                  pad_right: 14
+                  layout:
+                    type: flex
+                    flex_flow: column
+                    pad_row: 4
+                  widgets:
+                    - obj:
+                        width: 100%
+                        height: SIZE_CONTENT
+                        layout:
+                          type: flex
+                          flex_flow: row
+                          flex_align_main: space_between
+                        widgets:
+                          - label: {text_font: font_sub, text_color: "${c_muted}", text: "On the bus"}
+                          - label: {text_font: font_sub, text_color: "${c_muted}", text: "this panel: node 0x40 · fw 0.3.1"}
+                    - obj:
+                        width: 100%
+                        flex_grow: 1
+                        layout:
+                          type: GRID
+                          grid_rows: [FR(1), FR(1), FR(1), FR(1)]
+                          grid_columns: [FR(1), FR(1)]
+                          pad_column: 24
+                        widgets:
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 0, col: 0, name: Controller (HAT), nid: "0x10", state: operational, dot: "${c_accent}", state_color: "${c_muted}"}}
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 1, col: 0, name: maptool (Pi), nid: "0x01", state: operational, dot: "${c_accent}", state_color: "${c_muted}"}}
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 2, col: 0, name: Keypad front, nid: "0x14", state: operational, dot: "${c_accent}", state_color: "${c_muted}"}}
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 3, col: 0, name: Keypad rear, nid: "0x15", state: operational, dot: "${c_accent}", state_color: "${c_muted}"}}
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 0, col: 1, name: Outputs A, nid: "0x30", state: operational, dot: "${c_accent}", state_color: "${c_muted}"}}
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 1, col: 1, name: Outputs B, nid: "0x31", state: "EMCY 0x2310 · overcurrent", dot: "${c_warn}", state_color: "${c_warn}"}}
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 2, col: 1, name: GNSS, nid: "0x21", state: operational, dot: "${c_accent}", state_color: "${c_muted}"}}
+                          - !include {file: common/garmin_panel/node.yaml, vars: {row: 3, col: 1, name: Car gateway, nid: "0x22", state: "silent 4 min", dot: "${c_fault}", state_color: "${c_fault}"}}

@@ -1,0 +1,52 @@
+---
+# Garmin Panel charging source card (Power page), dimmed while it delivers nothing
+# vars: col, icon, name, value, unit, note
+obj:
+  grid_cell_row_pos: 0
+  grid_cell_column_pos: ${col}
+  grid_cell_x_align: STRETCH
+  grid_cell_y_align: STRETCH
+  bg_color: ${c_bar}
+  bg_opa: COVER
+  radius: 10
+  opa: 60%
+  pad_top: 12
+  pad_bottom: 12
+  pad_left: 14
+  pad_right: 14
+  widgets:
+    - label:
+        text_font: font_icon
+        text_color: ${c_muted}
+        text: "${icon}"
+    - label:
+        x: 50
+        y: 8
+        text_font: font_name
+        text: "${name}"
+    - obj:
+        align: LEFT_MID
+        y: 6
+        width: SIZE_CONTENT
+        height: SIZE_CONTENT
+        layout:
+          type: flex
+          flex_flow: row
+          flex_align_cross: end
+          pad_column: 6
+        widgets:
+          - label:
+              text_font: font_big
+              text: "${value}"
+          - label:
+              text_font: font_sub
+              text_color: ${c_muted}
+              pad_bottom: 6
+              text: "${unit}"
+    - label:
+        align: BOTTOM_LEFT
+        width: 100%
+        long_mode: DOT
+        text_font: font_sub
+        text_color: ${c_muted}
+        text: "${note}"

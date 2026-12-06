@@ -1,0 +1,47 @@
+---
+# Garmin Panel switch tile (mcu-lvgl): icon top left, keypad key top right, name and state at the bottom, state bar under them
+# vars: row, col (grid cell), icon (MDI glyph), name, state, key (keypad key or ""), bg, ic (icon), sub (state text), mark (bar), opa
+button:
+  grid_cell_row_pos: ${row}
+  grid_cell_column_pos: ${col}
+  grid_cell_x_align: STRETCH
+  grid_cell_y_align: STRETCH
+  bg_color: ${bg}
+  opa: ${opa}
+  pad_top: 8
+  pad_left: 10
+  pad_right: 10
+  pad_bottom: 12
+  widgets:
+    - label:
+        align: TOP_LEFT
+        text_font: font_icon
+        text_color: ${ic}
+        text: "${icon}"
+    - label:
+        align: TOP_RIGHT
+        text_font: font_key
+        text_color: ${c_muted}
+        text: "${key}"
+    - label:
+        align: BOTTOM_LEFT
+        y: -22
+        width: 100%
+        long_mode: DOT
+        text_font: font_name
+        text: "${name}"
+    - label:
+        align: BOTTOM_LEFT
+        width: 100%
+        long_mode: DOT
+        text_font: font_sub
+        text_color: ${sub}
+        text: "${state}"
+    - obj:
+        align: BOTTOM_MID
+        y: 6
+        width: 100%
+        height: 4
+        radius: 2
+        bg_color: ${mark}
+        bg_opa: COVER
