@@ -39,6 +39,8 @@ substitutions:
 
 esphome:
   name: mcu-${device}
+  includes:
+    - common/ppp_bytes.h  # ppp_bytes:: counts the PPP link's bytes for the Data Used sensor
   friendly_name: ${name}
   area: ${area}
   comment: ${comment}
@@ -306,6 +308,24 @@ sensor:
       entity_category: diagnostic
       filters:
         - heartbeat: ${report_interval}
+  # IP bytes in + out over PPP since boot (common/ppp_bytes.h), to check O2's bill: it bills per day
+  # by tier, so HA's statistics (total_increasing, resets on boot) give the MB per day
+  - platform: template
+    id: data_used
+    name: Data Used
+    entity_category: diagnostic
+    unit_of_measurement: kB
+    device_class: data_size
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      ppp_bytes::hook();
+      return ppp_bytes::total_kb();
+    filters:
+      - or:
+          - heartbeat: ${report_interval}
+          - delta: 1024
   # Filled from the +CGNSSINFO URC. lat/lon deltas are ~50 m at 48° N
   - platform: template
     id: latitude
