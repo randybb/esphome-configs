@@ -5,6 +5,8 @@
 #   GPIO2                              -> LED (switch gpio)
 #   GPIO22                             -> can_bus (canbus esp32_can rx_pin)
 #   GPIO23                             -> can_bus (canbus esp32_can tx_pin)
+#   GPIO32, 33, 25, 26, 27, 14, 12, 13 -> relay outputs 1-8 (output gpio), active high; for now an 8-LED module
+#                                         (Eltechsup, common GND) plugged into the DOIT's row 32 ... 13, GND
 substitutions:
   device: can-node-1
   name: CAN Node 1
@@ -16,6 +18,17 @@ esphome:
   friendly_name: ${name}
   area: ${area}
   comment: ${comment}
+  on_boot:
+    - lambda: |-
+        // maptool's relay module protocol (maptool lib/maptool/outputs.rb): RPDO1 0x230, byte 0 = channels 1-8
+        // (a bit each), the whole state in every frame; all off after 2 s without one (the controller's watchdog)
+        static canopen::FrameListener relays_rx{0x030, 0x0FF, [](void *, uint32_t can_id, const uint8_t *d, uint8_t len) {
+          if (can_id != 0x230 || len == 0)
+            return;
+          id(relays_state) = d[0];
+          id(relays_at) = millis();
+        }, nullptr};
+        id(relays).add_frame_listener(relays_rx);
 
 esp32:
   variant: esp32
@@ -47,11 +60,52 @@ canbus:
     rx_queue_len: 32
 
 canopen:
-  id: can_open
-  canbus_id: can_bus
-  node_id: 1
+  - id: can_open
+    canbus_id: can_bus
+    node_id: 1
+
+  # relay module for maptool (can.json "outputs": { "name": "relays", "node": 48, "channels": 8 }), a second local node
+  - id: relays
+    canbus_id: can_bus
+    node_id: 0x30
+    device_name: maptool-relays-8
+    heartbeat_interval: 5s
+
+globals:
+  - id: relays_state
+    type: uint8_t
+    initial_value: '0'
+  - id: relays_at
+    type: uint32_t
+    initial_value: '0'
+
+output:
+  - {platform: gpio, id: relay_1, pin: 32}
+  - {platform: gpio, id: relay_2, pin: 33}
+  - {platform: gpio, id: relay_3, pin: 25}
+  - {platform: gpio, id: relay_4, pin: 26}
+  - {platform: gpio, id: relay_5, pin: 27}
+  - {platform: gpio, id: relay_6, pin: 14}
+  - {platform: gpio, id: relay_7, pin: 12}  # strapping (flash voltage): must be low at boot -- a load to GND keeps it so
+  - {platform: gpio, id: relay_8, pin: 13}
+
+interval:
+  # the relays as maptool last sent them, off once it's silent for 2 s; written only on a change
+  - interval: 50ms
+    then:
+      - lambda: |-
+          static int written = -1;
+          uint8_t want = millis() - id(relays_at) < 2000 ? id(relays_state) : 0;
+          if (want == written)
+            return;
+          output::BinaryOutput *relays[8] = {id(relay_1), id(relay_2), id(relay_3), id(relay_4),
+                                             id(relay_5), id(relay_6), id(relay_7), id(relay_8)};
+          for (int i = 0; i < 8; i++)
+            relays[i]->set_state(want >> i & 1);
+          written = want;
 
 canopen_entities:
+  canopen_id: can_open
   remote_nodes:
     node2: mcu-can-node-2.yaml
 
