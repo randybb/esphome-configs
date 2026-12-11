@@ -15,17 +15,25 @@ esphome:
   friendly_name: XIAO STM32C5
   on_boot:
     - lambda: |-
-        // PKP RPDOs: 0x200 LED on, 0x300 LED blink (bytes 0-2: R, G, B masks of keys 1-8), 0x400 brightness 0-3F
+        // PKP RPDOs: 0x200 LED on, 0x300 LED blink (bytes 0-2: R, G, B masks of keys 1-8), 0x400 brightness 0-3F,
+        // 0x500 backlight (byte 0 brightness 0-3F, byte 1 colour 1-9); ours: colour 0 = each off key its own colour
+        // from bytes 3-5 of 0x200 (R, G, B masks), dimmed to the backlight brightness
         static canopen::FrameListener pkp_rx{0x014, 0x0FF, [](void *, uint32_t can_id, const uint8_t *d, uint8_t len) {
           if (id(pkp).get_nmt_state() != canopen::NMTState::NMT_STATE_OPERATIONAL || len == 0)
             return;
           uint32_t bits = d[0] | (len > 1 ? d[1] << 8 : 0) | (len > 2 ? d[2] << 16 : 0);
-          if (can_id == 0x214)
+          if (can_id == 0x214) {
             id(pkp_led_on) = bits;
+            id(pkp_led_dim) = len >= 6 ? d[3] | d[4] << 8 | d[5] << 16 : 0;
+          }
           else if (can_id == 0x314)
             id(pkp_led_blink) = bits;
           else if (can_id == 0x414)
             id(pkp_brightness) = d[0] > 0x3F ? 0x3F : d[0];
+          else if (can_id == 0x514) {
+            id(pkp_backlight) = d[0] > 0x3F ? 0x3F : d[0];
+            id(pkp_backlight_color) = len > 1 && d[1] <= 9 ? d[1] : 7;
+          }
         }, nullptr};
         id(pkp).add_frame_listener(pkp_rx);
 
@@ -160,6 +168,16 @@ globals:
   - id: pkp_brightness
     type: uint8_t
     initial_value: '0x3F'
+  - id: pkp_led_dim
+    type: uint32_t
+    initial_value: '0'
+  # off until the consumer sets it (0x514)
+  - id: pkp_backlight
+    type: uint8_t
+    initial_value: '0'
+  - id: pkp_backlight_color
+    type: uint8_t
+    initial_value: '7'
 
 interval:
   # keys TPDO 0x194 (byte 0: keys 1-8) on every change, as the real one (event-driven)
@@ -172,21 +190,35 @@ interval:
             return;
           if (id(pkp).send_frame(0x194, &keys, 1))
             id(pkp_keys_sent) = keys;
-  # LEDs: the on colour; with blink, alternating with the blink colour every 500 ms (off if not on)
+  # LEDs: the on colour; with blink, alternating with the blink colour every 500 ms (off if not on); a key not lit
+  # shows the backlight: its colour (PKP codes 1-9), or with colour 0 the key's own dim colour (0x214 bytes 3-5)
   - interval: 500ms
     then:
       - lambda: |-
+          // PKP backlight colours 1-9: red, green, blue, yellow, cyan, violet, white, amber, yellow-green
+          static const uint8_t BACKLIGHT[10][3] = {{0, 0, 0}, {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0},
+                                                   {0, 255, 255}, {255, 0, 255}, {255, 255, 255}, {255, 120, 0}, {150, 255, 0}};
           static bool phase = false;
           phase = !phase;
-          uint8_t lvl = 255 * id(pkp_brightness) / 0x3F;
+          uint8_t lvl = 255 * id(pkp_brightness) / 0x3F, blvl = 255 * id(pkp_backlight) / 0x3F;
           uint8_t rgb[8 * 3];
           for (int i = 0; i < 8; i++) {
             auto col = [i](uint32_t b) { return (b >> i & 1) | (b >> (i + 8) & 1) << 1 | (b >> (i + 16) & 1) << 2; };
             int on = col(id(pkp_led_on)), bl = col(id(pkp_led_blink));
             int c = phase && bl ? bl : (bl && !on ? 0 : on);
-            rgb[i * 3] = c & 1 ? lvl : 0;
-            rgb[i * 3 + 1] = c & 2 ? lvl : 0;
-            rgb[i * 3 + 2] = c & 4 ? lvl : 0;
+            if (c) {
+              rgb[i * 3] = c & 1 ? lvl : 0;
+              rgb[i * 3 + 1] = c & 2 ? lvl : 0;
+              rgb[i * 3 + 2] = c & 4 ? lvl : 0;
+            } else if (id(pkp_backlight_color) == 0) {
+              int dim = col(id(pkp_led_dim));
+              rgb[i * 3] = dim & 1 ? blvl : 0;
+              rgb[i * 3 + 1] = dim & 2 ? blvl : 0;
+              rgb[i * 3 + 2] = dim & 4 ? blvl : 0;
+            } else {
+              for (int k = 0; k < 3; k++)
+                rgb[i * 3 + k] = BACKLIGHT[id(pkp_backlight_color)][k] * blvl / 255;
+            }
           }
           id(byte_button).set_leds(rgb, 8);
 
