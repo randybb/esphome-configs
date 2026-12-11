@@ -52,6 +52,9 @@ esphome:
             axp->writeRegister(0x27, (3300 - 700) / 25);                         // DC3 (LCD backlight) 3.3 V
             axp->writeRegister(0x28, (axp->readRegister(0x28) & 0x0F) | 0xF0);  // LDO2 3.3 V
             axp->writeRegister(0x12, axp->readRegister(0x12) | 0x46);            // EXTEN, LDO2, DC3
+            // speaker amp off (SPK_EN = AXP GPIO2 low): G2 carries the Faces LED data, the NS4168 would play it
+            axp->writeRegister(0x93, 0x00);                                      // GPIO2 NMOS open-drain output
+            axp->writeRegister(0x94, axp->readRegister(0x94) & ~0x04);           // GPIO2 low
             axp->writeRegister(0x95, (axp->readRegister(0x95) & 0x72) | 0x84);  // GPIO4 output
             axp->writeRegister(0x96, axp->readRegister(0x96) & ~0x02);
             delay(100);
