@@ -50,13 +50,16 @@ i2c:
     dts_node_override: i2c1
 
 # Blink Marine PKP 2400SI emulation (docs: home-gitops canopen-nodes.adoc): like the real one, not active until
-# NMT Start (000#0114); 0x14, because the AtomS3 emulates a PKP 2600SI at 0x15
+# NMT Start (000#0114); 0x14, because the AtomS3 emulates a PKP 2600SI at 0x15. Not 100 % compatible on purpose:
+# the name tells maptool what it is (8 keys, 8 knobs, no can.json needed), a heartbeat says it's there, the
+# 8Encoder's knobs ride along (TPDO1 byte 1: their buttons; TPDO2 0x294: a byte per knob)
 canopen:
   - id: pkp
     canbus_id: can_bus
     node_id: 0x14
     nmt_startup: pre_operational
-    device_name: PKP2400SI
+    device_name: maptool-pad-8k8e
+    heartbeat_interval: 5s
 
 m5stack_byte:
   - id: byte_button
@@ -156,9 +159,6 @@ number:
           }
 
 globals:
-  - id: pkp_keys_sent
-    type: uint8_t
-    initial_value: '0'
   - id: pkp_led_on
     type: uint32_t
     initial_value: '0'
@@ -180,16 +180,31 @@ globals:
     initial_value: '7'
 
 interval:
-  # keys TPDO 0x194 (byte 0: keys 1-8) on every change, as the real one (event-driven)
+  # keys TPDO 0x194 (byte 0: keys 1-8, byte 1: knob buttons 1-8) and knobs TPDO 0x294 (a byte each: the
+  # position 0..8 or the counter mod 256), each on every change, as the real one (event-driven)
   # TODO on arrival: ByteButton bit polarity is not documented; here a pressed key reads 0 (drop the ~ if not)
   - interval: 20ms
     then:
       - lambda: |-
-          uint8_t keys = ~id(byte_button).get_state();
-          if (keys == id(pkp_keys_sent) || id(pkp).get_nmt_state() != canopen::NMTState::NMT_STATE_OPERATIONAL)
+          if (id(pkp).get_nmt_state() != canopen::NMTState::NMT_STATE_OPERATIONAL)
             return;
-          if (id(pkp).send_frame(0x194, &keys, 1))
-            id(pkp_keys_sent) = keys;
+          binary_sensor::BinarySensor *buttons[8] = {id(encoder_button_1), id(encoder_button_2), id(encoder_button_3),
+                                                     id(encoder_button_4), id(encoder_button_5), id(encoder_button_6),
+                                                     id(encoder_button_7), id(encoder_button_8)};
+          sensor::Sensor *encs[8] = {id(encoder_1), id(encoder_2), id(encoder_3), id(encoder_4),
+                                     id(encoder_5), id(encoder_6), id(encoder_7), id(encoder_8)};
+          uint8_t keys[2] = {(uint8_t) ~id(byte_button).get_state(), 0}, knobs[8];
+          for (int i = 0; i < 8; i++) {
+            keys[1] |= buttons[i]->state << i;
+            knobs[i] = std::isnan(encs[i]->state) ? 0 : (int32_t) encs[i]->state & 0xFF;
+          }
+          static uint8_t keys_sent[2], knobs_sent[8];
+          static bool sent = false;
+          if ((!sent || memcmp(keys, keys_sent, 2)) && id(pkp).send_frame(0x194, keys, 2))
+            memcpy(keys_sent, keys, 2);
+          if ((!sent || memcmp(knobs, knobs_sent, 8)) && id(pkp).send_frame(0x294, knobs, 8))
+            memcpy(knobs_sent, knobs, 8);
+          sent = true;
   # LEDs: the on colour; with blink, alternating with the blink colour every 500 ms (off if not on); a key not lit
   # shows the backlight: its colour (PKP codes 1-9), or with colour 0 the key's own dim colour (0x214 bytes 3-5)
   - interval: 500ms
