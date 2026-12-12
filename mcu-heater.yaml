@@ -195,6 +195,11 @@ switch:
     id: heating_enabled
     device_id: heating
     optimistic: True
+  - platform: template
+    name: Fireplace Override
+    id: heating_fireplace_override
+    device_id: heating
+    optimistic: True
   - platform: gpio
     name: Demand # Hot Water Heating Demand (to Heater)
     id: hot_water_demand
@@ -472,12 +477,15 @@ binary_sensor:
     id: heating_fireplace_fire
     entity_id: binary_sensor.heating_fireplace_fire
     device_id: heating
+    on_release:
+      then:
+        - switch.turn_off: heating_fireplace_override
   - platform: template
     id: request_heating_demand
     name: Request Demand
     device_id: heating
     lambda: |-
-      if (id(trv_heating_demand).state && id(heating_enabled).state && !id(heating_fireplace_fire).state) {
+      if (id(trv_heating_demand).state && id(heating_enabled).state && (!id(heating_fireplace_fire).state || id(heating_fireplace_override).state)) {
         return true;
       } else {
         return false;
