@@ -76,6 +76,10 @@ esp32:
   # ipv6_only: !include common/ipv6_only.yaml
 
 external_components:
+  # SMS and cell broadcast URCs with their payload line; drop once upstream
+  - source: github://randybb/esphome@modem-urc-two-line
+    components: [modem]
+    refresh: 1h
   - source: github://m5stack/esphome-yaml
     components: [axp192]
     refresh: 1h
@@ -113,6 +117,10 @@ modem:
     - AT+CGPSXE=1
     - AT+CGPSXDAUTO=1
   on_connect:
+    # SMS and cell broadcasts (EU-Alert / CMAS channels 4370-4395, tests 4380-4382 included) as URCs in
+    # PDU mode, raw to MQTT. Needs the SIM, so not in init_at (SIM still off there); one line, send_at has one slot
+    - modem.send_at: AT+CMGF=0;+CSCB=0,"4370-4395";+CNMI=2,2,2,0,0
+    - delay: 2s
     # Survives an ESP reboot without a modem power cycle; the modem answers ERROR if GNSS already runs
     - if:
         condition:
@@ -426,6 +434,11 @@ text_sensor:
       internal: true
       on_value:
         - lambda: |-
+            // +CMT: / +CBM: header, line feed, PDU in hex; kept raw and decoded in HA
+            if (x.rfind("+CMT:", 0) == 0 || x.rfind("+CBM:", 0) == 0) {
+              id(mqtt_client).publish(x[3] == 'M' ? "mcu-${device}/sms" : "mcu-${device}/cell_broadcast", x, 1, true);
+              return;
+            }
             // +CPSI: <system mode>,<operation mode>[,<MCC>-<MNC>,...]
             char op[16];
             if (sscanf(x.c_str(), "+CPSI: %*[^,],%*[^,],%15[^,]", op) == 1) {
