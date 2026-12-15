@@ -18,6 +18,7 @@ struct Info {
   double lat{0}, lon{0};     // degrees
   float speed_kmh{0};
   float heading{0};          // degrees
+  size_t payload{0};         // offset of the facility message (BTP payload) in the frame, 0 = none
 };
 
 inline const char *port_name(uint16_t port) {
@@ -127,8 +128,11 @@ inline bool parse(const std::vector<uint8_t> &frame, Info &out) {
   out.speed_kmh = speed * 0.036f;
   out.heading = be16(f + pv + 22) / 10.0f;
 
-  if ((common_nh == 1 || common_nh == 2) && i + ext + 2 <= n)  // BTP-A / BTP-B
+  if ((common_nh == 1 || common_nh == 2) && i + ext + 2 <= n) {  // BTP-A / BTP-B
     out.port = be16(f + i + ext);
+    if (i + ext + 4 < n)
+      out.payload = i + ext + 4;
+  }
   return true;
 }
 

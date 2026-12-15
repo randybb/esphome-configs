@@ -1,6 +1,6 @@
-// Self-check for decode.h: one signed SHB CAM frame from a passenger car.
+// Self-check for decode.h and can_tx.h: one signed SHB CAM frame from a passenger car.
 // Build: g++ -std=c++20 decode_test.cpp -o /tmp/t && /tmp/t
-#include "decode.h"
+#include "can_tx.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -20,6 +20,7 @@ int main() {
   f.insert(f.end(), pv, pv + 24);
   uint8_t media[4] = {0}; f.insert(f.end(), media, media + 4);
   uint8_t btp[4] = {0x07, 0xD1, 0, 0}; f.insert(f.end(), btp, btp + 4);  // port 2001
+  for (int k = 0; k < 10; k++) f.push_back(0xA0 + k);                     // CAM payload, 10 bytes
   Info i;
   assert(parse(f, i));
   assert(i.secured && i.port == 2001 && i.station_type == 5);
@@ -28,6 +29,26 @@ int main() {
   assert(i.addr == 0x1400010203040506ULL);
   assert(handle(f) && stats.cam == 1);
   assert(due(i.addr, 1000, 1000) && !due(i.addr, 1999, 1000) && due(2, 1999, 1000) && due(i.addr, 2000, 1000));
+  assert(i.payload == f.size() - 10 && f[i.payload] == 0xA0);
+
+  // CAN: station frames + MSG_START + 2 MSG_DATA (8 + 2 bytes)
+  struct Frame { uint32_t id; std::vector<uint8_t> d; };
+  std::vector<Frame> bus;
+  auto send = [&](uint32_t id, const uint8_t *d, size_t n) { bus.push_back({id, {d, d + n}}); return true; };
+  const uint16_t key = its_g5_can::station_key(i.addr);
+  assert(its_g5_can::forward(f, i, -71.6f, 10000, send) == 5);
+  assert(bus[0].id == (0x1E010000u | key) && bus[1].id == (0x1E020000u | key));
+  assert(bus[0].d[0] == 0x40 && bus[0].d[3] == 0x1C);              // lat 481528384 LE
+  assert(bus[1].d[0] == 0x6E && bus[1].d[1] == 0x05);              // 1390 * 0.01 m/s
+  assert(bus[1].d[2] == 0xD2 && bus[1].d[3] == 0x04);              // 1234 * 0.1 deg
+  assert(bus[1].d[4] == 5 && bus[1].d[5] == 1 && bus[1].d[6] == 1 && int8_t(bus[1].d[7]) == -72);
+  assert(bus[2].id == 0x1E100000u && bus[2].d[4] == 10 && bus[2].d[2] == 0xD1 && bus[2].d[3] == 0x07);
+  assert(bus[3].id == 0x1E110001u && bus[3].d.size() == 8 && bus[3].d[0] == 0xA0);
+  assert(bus[4].id == 0x1E110002u && bus[4].d.size() == 2 && bus[4].d[1] == 0xA9);
+  bus.clear();
+  assert(its_g5_can::forward(f, i, -70, 10500, send) == 0);        // both rate limited
+  assert(its_g5_can::forward(f, i, -70, 11000, send) == 5 && bus[2].id == 0x1E101000u);  // next seq
+
   f[30] = 0x48; assert(!parse(f, i));  // not GeoNetworking
   std::puts("ok");
 }
