@@ -43,6 +43,8 @@ substitutions:
   # The modem reports only DOP; accuracy in m = DOP * this typical range error. Tune against a known spot
   gnss_uere_m: "5"
 
+  ota_host: !secret mqtt_ext  # HA is on the same address; firmware from https://<address>/local/<file>
+
 esphome:
   name: mcu-${device}
   build_flags:
@@ -61,6 +63,7 @@ esphome:
           id(pmu_axp).setChargeTargetVoltage(XPOWERS_AXP192_CHG_VOL_4V2);
           // The component's current enum is not the AXP192's (its 500MA sets 1000 mA): bits 3-0, 11 = 1000 mA
           id(pmu_axp).writeRegister(0x33, (id(pmu_axp).readRegister(0x33) & 0xF0) | 11);
+          id(pmu_axp).writeRegister(0x42, id(pmu_axp).readRegister(0x42) | 1);  // long press of PWR, see interval
       - logger.log: turning modem on
       - switch.turn_on: led
       - switch.turn_on: modem_enable
@@ -84,12 +87,43 @@ esp32:
     advanced:
       flash_chip: generic
       sram1_as_iram: true
+    sdkconfig_options:
+      # Wi-Fi's DNS servers would stay in use over LTE after it is turned off
+      CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF: y
 
-# packages:
-  # common: !include common/common.yaml # modem only for now, no WiFi
-  # ipv6_only: !include common/ipv6_only.yaml
+packages:
+  wifi: !include common/wifi.yaml
+
+# Off after every boot, turned on by the Wi-Fi switch over MQTT. The default route while connected:
+# new connections use it, the MQTT session stays on LTE until it reconnects
+wifi:
+  enable_on_boot: false
+  reboot_timeout: 0s  # left on out of range, it must not reboot the tracker
+
+http_request:
+  timeout: 15s  # TLS over LTE
+
+ota:
+  # Over LTE or Wi-Fi, started by the message in mqtt: below
+  - platform: http_request
+    id: ota_http
+    on_begin:
+      - mqtt.publish: {topic: "mcu-${device}/ota/status", payload: "started"}
+    on_end:
+      - mqtt.publish: {topic: "mcu-${device}/ota/status", payload: "done, rebooting"}
+    on_error:
+      - mqtt.publish:
+          topic: mcu-${device}/ota/status
+          payload: !lambda return str_sprintf("error %u", x);
+  # `esphome upload` while Wi-Fi is on
+  - platform: esphome
+    password: !secret ota_password
 
 external_components:
+  # esp32_can on the TWAI node driver (testing esphome#24347)
+  - source: github://pr#24347
+    components: [esp32_can]
+    refresh: 1h
   # SMS and cell broadcast URCs with their payload line; drop once upstream
   - source: github://randybb/esphome@modem-urc-two-line
     components: [modem]
@@ -211,6 +245,27 @@ mqtt:
           root["json_attributes_topic"] = "mcu-${device}/location";
           root["availability_topic"] = "mcu-${device}/status";
           root["device"].to<JsonObject>()["identifiers"].to<JsonArray>().add(get_mac_address());
+  # {"file": "<name in HA's config/www>", "md5": "<32 hex digits>"}, not retained. MQTT is not encrypted,
+  # so the host is fixed here: the message can't point the tracker to another server
+  on_json_message:
+    - topic: mcu-${device}/ota
+      then:
+        - if:
+            condition:
+              lambda: |-
+                std::string md5 = x["md5"] | "";
+                return md5.size() == 32 && !std::string(x["file"] | "").empty();
+            then:
+              # A retained one would flash again after every reconnect
+              - mqtt.publish: {topic: "mcu-${device}/ota", payload: "", retain: true}
+              - ota.http_request.flash:
+                  id: ota_http
+                  url: !lambda |-
+                    return "https://${ota_host}/local/" + std::string(x["file"] | "");
+                  md5: !lambda |-
+                    return std::string(x["md5"] | "");
+            else:
+              - mqtt.publish: {topic: "mcu-${device}/ota/status", payload: "bad request"}
 
 output:
   # DLDO3 in the m5stack component = AXP192 LDO3
@@ -228,6 +283,26 @@ rtttl:
 
 binary_sensor:
   - <<: !include common/binary_sensor/status.yaml
+  # mcu-tracker-v2x sends only what it receives, so the tracker pings it (interval below) and looks for the
+  # ACK: without one the TX error counter goes to 128 and stays there, the first ACK brings it below.
+  # It proves a running CAN controller, not a working receiver
+  - platform: template
+    name: V2X
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: |-
+      if (millis() < 15000)
+        return {};  // no ping yet
+      auto status = id(can_bus).get_status();
+      return !status.bus_off && status.tx_error_counter < 128;
+  - platform: template
+    name: Meshtastic
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: |-
+      if (millis() < 15000)
+        return {};
+      return id(mesh).is_connected();
   - platform: template
     id: battery_low
     name: Battery Low
@@ -247,10 +322,7 @@ binary_sensor:
       - logger.log:
           level: WARN
           format: Battery empty, powering off
-      - modem.disable
-      - delay: 10s
-      # REG 32H bit 7: power off; the component's shutdown() writes the AXP2101 register
-      - lambda: id(pmu_axp).writeRegister(0x32, id(pmu_axp).readRegister(0x32) | 0x80);
+      - script.execute: power_off
   - platform: gpio
     id: modem_dtr
     pin: 32
@@ -476,6 +548,16 @@ switch:
       - modem.send_at: AT+CGPS=1
     turn_off_action:
       - modem.send_at: AT+CGPS=0
+  - platform: template
+    id: wifi_switch
+    name: Wi-Fi
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - wifi.enable:
+    turn_off_action:
+      - wifi.disable:
 
 text_sensor:
   - <<: !include common/text_sensor/version.yaml
@@ -508,7 +590,7 @@ text_sensor:
             if (x.rfind("+CBM:", 0) == 0)
               id(cell_broadcast_urc).execute(x);
             if (x.rfind("+CMT:", 0) == 0 || x.rfind("+CBM:", 0) == 0) {
-              id(mqtt_client).publish(x[3] == 'M' ? "mcu-${device}/sms" : "mcu-${device}/cell_broadcast", x, 1, true);
+              id(mqtt_client).publish(x[3] == 'T' ? "mcu-${device}/sms" : "mcu-${device}/cell_broadcast", x, 1, true);
               return;
             }
             // +CPSI: <system mode>,<operation mode>[,<MCC>-<MNC>,...]
@@ -552,6 +634,28 @@ text_sensor:
             id(longitude).publish_state(f[ns + 2] == "W" ? -lon : lon);
 
 script:
+  # The modem has its own converter on the battery side of the AXP192: it stays on unless GPIO25 turns it off
+  - id: power_off
+    mode: single
+    then:
+      - logger.log: Powering off
+      - script.execute:
+          id: show_message
+          header: "POWER OFF"
+          text: "Modem is turning off"
+      - rtttl.play:
+          id: buzzer
+          rtttl: "off:d=8,o=6,b=180:e,c"
+      - modem.send_at: AT+CPOF
+      - wait_until:
+          condition:
+            binary_sensor.is_off: modem_status
+          timeout: 1500ms
+      - switch.turn_off: modem_enable
+      # With PWR held the AXP192 cuts the power itself at 4 s; done here sooner, the held key would start it again
+      - delay: 3s
+      # REG 32H bit 7: power off; the component's shutdown() writes the AXP2101 register
+      - lambda: id(pmu_axp).writeRegister(0x32, id(pmu_axp).readRegister(0x32) | 0x80);
   # A cell broadcast page; repeats of a message are dropped by the receiver
   - id: cell_broadcast_urc
     mode: queued
@@ -656,6 +760,15 @@ globals:
     initial_value: "0"
 
 interval:
+  # Long press of PWR (1.5 s): REG 46H bit 0, cleared by writing 1
+  - interval: 250ms
+    then:
+      - lambda: |-
+          int irq = id(pmu_axp).readRegister(0x46);
+          if (irq < 0 || !(irq & 1))
+            return;
+          id(pmu_axp).writeRegister(0x46, 1);
+          id(power_off).execute();
   # Counts the PPP link from its first seconds; an alert with a lost page still goes out
   - interval: 5s
     then:
@@ -664,6 +777,14 @@ interval:
           cell_broadcast::Message m;
           while (cell_broadcast::receiver.flush(millis(), m))
             id(cell_broadcast_alert).execute(m.id, m.text);
+  # Ping for the V2X sensor, type 0x00 of the ITS-G5 protocol (home-gitops docs/canopen-nodes.adoc)
+  - interval: 10s
+    then:
+      - canbus.send:
+          canbus_id: can_bus
+          can_id: 0x1E000000
+          use_extended_id: true
+          data: []
   # Position into the mesh; without a fix there is nothing to send
   - interval: 5min
     then:
