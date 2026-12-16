@@ -335,6 +335,13 @@ binary_sensor:
 
 button:
   - <<: !include common/button/restart.yaml
+  # Turns everything off, like a long press of PWR; only PWR (1 s) turns it on again
+  - platform: template
+    name: Power Off
+    icon: mdi:power
+    entity_category: config
+    on_press:
+      - script.execute: power_off
   - platform: template
     name: Buzzer Test
     entity_category: diagnostic
@@ -639,6 +646,8 @@ script:
     mode: single
     then:
       - logger.log: Powering off
+      # The broker would send the last will only after 1.5x the keepalive
+      - mqtt.publish: {topic: "mcu-${device}/status", payload: "offline", retain: true}
       - script.execute:
           id: show_message
           header: "POWER OFF"
@@ -646,6 +655,7 @@ script:
       - rtttl.play:
           id: buzzer
           rtttl: "off:d=8,o=6,b=180:e,c"
+      - delay: 300ms  # for the MQTT message
       - modem.send_at: AT+CPOF
       - wait_until:
           condition:
