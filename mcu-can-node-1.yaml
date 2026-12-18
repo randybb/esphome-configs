@@ -80,14 +80,31 @@ globals:
     initial_value: '0'
 
 output:
-  - {platform: gpio, id: relay_1, pin: 32}
-  - {platform: gpio, id: relay_2, pin: 33}
-  - {platform: gpio, id: relay_3, pin: 25}
-  - {platform: gpio, id: relay_4, pin: 26}
-  - {platform: gpio, id: relay_5, pin: 27}
-  - {platform: gpio, id: relay_6, pin: 14}
-  - {platform: gpio, id: relay_7, pin: 12}  # strapping (flash voltage): must be low at boot -- a load to GND keeps it so
-  - {platform: gpio, id: relay_8, pin: 13}
+  - platform: gpio
+    id: relay_1
+    pin: 32
+  - platform: gpio
+    id: relay_2
+    pin: 33
+  - platform: gpio
+    id: relay_3
+    pin: 25
+  - platform: gpio
+    id: relay_4
+    pin: 26
+  - platform: gpio
+    id: relay_5
+    pin: 27
+  - platform: gpio
+    id: relay_6
+    pin: 14
+  - platform: gpio
+    id: relay_7
+    # strapping (flash voltage): must be low at boot -- a load to GND keeps it so
+    pin: 12
+  - platform: gpio
+    id: relay_8
+    pin: 13
 
 interval:
   # the relays as maptool last sent them, off once it's silent for 2 s; written only on a change
@@ -140,11 +157,19 @@ binary_sensor:
             condition:
               lambda: return id(light1_state).state || id(light2_state).state;
             then:
-              - canopen_entities.light.turn_off: {node: node2, entity: light1}
-              - canopen_entities.light.turn_off: {node: node2, entity: light2}
+              - canopen_entities.light.turn_off:
+                  node: node2
+                  entity: light1
+              - canopen_entities.light.turn_off:
+                  node: node2
+                  entity: light2
             else:
-              - canopen_entities.light.turn_on: {node: node2, entity: light1}
-              - canopen_entities.light.turn_on: {node: node2, entity: light2}
+              - canopen_entities.light.turn_on:
+                  node: node2
+                  entity: light1
+              - canopen_entities.light.turn_on:
+                  node: node2
+                  entity: light2
 
 sensor:
   - platform: canopen_entities
