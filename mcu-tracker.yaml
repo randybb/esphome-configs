@@ -43,6 +43,7 @@ substitutions:
   # The modem reports only DOP; accuracy in m = DOP * this typical range error. Tune against a known spot
   gnss_uere_m: "5"
 
+  mesh_ble_pin: !secret mesh_ble_pin
   ota_host: !secret mqtt_ext  # HA is on the same address; firmware from https://<address>/local/<file>
 
 esphome:
@@ -52,6 +53,7 @@ esphome:
   includes:
     - common/ppp_bytes.h  # ppp_bytes:: counts the PPP link's bytes for the Data Used sensor
     - common/cell_broadcast.h  # cell_broadcast:: decodes EU-Alert PDUs, splits text
+    - common/its_g5/can_rx.h  # its_g5_rx:: V2X warnings and stations in range from mcu-tracker-v2x
   friendly_name: ${name}
   area: ${area}
   comment: ${comment}
@@ -94,10 +96,14 @@ esp32:
 packages:
   wifi: !include common/wifi.yaml
 
-# Off after every boot, turned on by the Wi-Fi switch over MQTT. The default route while connected:
-# new connections use it, the MQTT session stays on LTE until it reconnects
+# Off after every boot, turned on by the Wi-Fi switch over MQTT or a mesh command. The default route while
+# connected, for new connections only: network_changed reconnects MQTT
 wifi:
   enable_on_boot: false
+  on_connect:
+    - script.execute: network_changed
+  on_disconnect:
+    - script.execute: network_changed
   reboot_timeout: 0s  # left on out of range, it must not reboot the tracker
 
 http_request:
@@ -155,9 +161,7 @@ meshtastic_serial:
     - logger.log:
         format: "Mesh !%08x: %s (%.0f dBm, %d hops)"
         args: [(unsigned) from, text.c_str(), rx.rssi, rx.hops]
-    - rtttl.play:
-        id: buzzer
-        rtttl: "mesh:d=16,o=6,b=180:c,e"
+    - script.execute: {id: beep, song: "mesh:d=16,o=6,b=180:c,e"}
     - script.execute:
         id: show_message
         header: !lambda |-
@@ -165,6 +169,201 @@ meshtastic_serial:
           snprintf(buf, sizeof(buf), "%04X ch%u", (unsigned) (from & 0xFFFF), (unsigned) rx.channel);
           return std::string(buf);
         text: !lambda return text;
+    # Only from the private channel
+    - if:
+        condition:
+          lambda: return rx.channel == ${mesh_channel};
+        then:
+          - script.execute:
+              id: mesh_command
+              text: !lambda return text;
+
+  # With "tracker nodelog on": the node's lines about Bluetooth and the app connection, to MQTT (costs data)
+  on_log:
+    - lambda: |-
+          std::string m = str_lower_case(message);
+          for (const char *word : {"ble", "bluetooth", "nimble", "pass", "auth", "bond", "phone", "connect", "pair"}) {
+            if (m.find(word) != std::string::npos) {
+              ESP_LOGI("mesh", "Node: %s", message.c_str());
+              id(mqtt_client).publish("mcu-${device}/node_log", message);
+              return;
+            }
+          }
+  # Errors for our own packets only: with the phone on Bluetooth, the errors for its packets come here too
+  on_ack:
+    - lambda: |-
+          if (error == 0)
+            return;
+          auto &ids = id(sent_ids);
+          if (std::find(ids.begin(), ids.end(), packet_id) == ids.end())
+            return;
+          id(mesh_reply).execute(error == 38 ? std::string("Node dropped a message: sent too fast")
+                                             : str_sprintf("Node refused a message: error %u", (unsigned) error));
+  # Our node's answers to admin messages (tracker ble?, ble on/off), to the private channel
+  on_packet:
+    - lambda: |-
+          if (from != id(mesh).get_node_num() || (portnum != 5 && portnum != 6))
+            return;
+          // Protobuf fields of a message: number -> varint value or bytes
+          auto field = [](const std::vector<uint8_t> &m, uint32_t want, uint64_t &value, std::vector<uint8_t> &bytes) {
+            for (size_t i = 0; i < m.size();) {
+              uint64_t key = 0, v = 0;
+              for (int sh = 0; i < m.size(); sh += 7) {
+                key |= uint64_t(m[i] & 0x7F) << sh;
+                if (!(m[i++] & 0x80))
+                  break;
+              }
+              const int wire = key & 7;
+              if (wire == 0 || wire == 2) {
+                for (int sh = 0; i < m.size(); sh += 7) {
+                  v |= uint64_t(m[i] & 0x7F) << sh;
+                  if (!(m[i++] & 0x80))
+                    break;
+                }
+              } else if (wire == 5) {
+                i += 4;
+                continue;
+              } else if (wire == 1) {
+                i += 8;
+                continue;
+              } else {
+                return false;
+              }
+              if (wire == 2) {
+                if (v > m.size() - i)
+                  return false;
+                if ((key >> 3) == want) {
+                  bytes.assign(m.begin() + i, m.begin() + i + v);
+                  return true;
+                }
+                i += v;
+              } else if ((key >> 3) == want) {
+                value = v;
+                return true;
+              }
+            }
+            return false;
+          };
+          uint64_t v = 0;
+          std::vector<uint8_t> config, bt;
+          if (portnum == 5)  // Routing errors: on_ack, which knows the packet
+            return;
+          if (!field(payload, 6, v, config))  // get_config_response
+            return;
+          if (field(config, 8, v, bt)) {  // security: with the private key, as the answer goes to us, its local client
+            if (id(node_log_wanted) < 0)
+              return;
+            std::string security;
+            for (size_t i = 0; i < bt.size();) {  // all but debug_log_api_enabled (6)
+              const size_t start = i;
+              uint64_t key = 0, n = 0;
+              for (int sh = 0; i < bt.size(); sh += 7) {
+                key |= uint64_t(bt[i] & 0x7F) << sh;
+                if (!(bt[i++] & 0x80))
+                  break;
+              }
+              const int wire = key & 7;
+              if (wire == 0 || wire == 2) {
+                for (int sh = 0; i < bt.size(); sh += 7) {
+                  n |= uint64_t(bt[i] & 0x7F) << sh;
+                  if (!(bt[i++] & 0x80))
+                    break;
+                }
+                if (wire == 2)
+                  i += n;
+              } else {
+                i += wire == 5 ? 4 : 8;
+              }
+              if (i > bt.size())
+                return;  // damaged, nothing sent
+              if ((key >> 3) != 6)
+                security.append(bt.begin() + start, bt.begin() + i);
+            }
+            if (id(node_log_wanted) == 1)
+              security += std::string{char(6 << 3), char(1)};
+            auto put_len = [](std::string &out, size_t n) {
+              for (; n > 0x7F; n >>= 7)
+                out += char((n & 0x7F) | 0x80);
+              out += char(n);
+            };
+            std::string cfg{char(8 << 3 | 2)};
+            put_len(cfg, security.size());
+            cfg += security;
+            std::string admin{char(0x92), char(0x02)};
+            put_len(admin, cfg.size());
+            admin += cfg;
+            id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, admin, id(mesh).get_node_num());
+            id(mesh_reply).execute(id(node_log_wanted) == 1 ? "Node log to MQTT on, the node reboots"
+                                                            : "Node log off, the node reboots");
+            id(node_log_wanted) = -1;
+            return;
+          }
+          if (field(config, 4, v, bt)) {  // network
+            uint64_t wifi = 0;
+            field(bt, 1, wifi, config);
+            if (!wifi) {
+              ESP_LOGD("mesh", "Node Wi-Fi off");
+              return;
+            }
+            // Bluetooth does not start while the node's Wi-Fi is on: the same network config back without
+            // wifi_enabled (1), so false; the node reboots. AdminMessage.set_config (34) -> Config.network (4)
+            auto put_len = [](std::string &out, size_t n) {
+              for (; n > 0x7F; n >>= 7)
+                out += char((n & 0x7F) | 0x80);
+              out += char(n);
+            };
+            std::string network;
+            for (size_t i = 0; i < bt.size();) {
+              const size_t start = i;
+              uint64_t key = 0, n = 0;
+              for (int sh = 0; i < bt.size(); sh += 7) {
+                key |= uint64_t(bt[i] & 0x7F) << sh;
+                if (!(bt[i++] & 0x80))
+                  break;
+              }
+              const int wire = key & 7;
+              if (wire == 0 || wire == 2) {
+                for (int sh = 0; i < bt.size(); sh += 7) {
+                  n |= uint64_t(bt[i] & 0x7F) << sh;
+                  if (!(bt[i++] & 0x80))
+                    break;
+                }
+                if (wire == 2)
+                  i += n;
+              } else {
+                i += wire == 5 ? 4 : 8;
+              }
+              if (i > bt.size())
+                return;  // damaged, nothing sent
+              if ((key >> 3) != 1)
+                network.append(bt.begin() + start, bt.begin() + i);
+            }
+            std::string cfg{char(4 << 3 | 2)};
+            put_len(cfg, network.size());
+            cfg += network;
+            std::string admin{char(0x92), char(0x02)};
+            put_len(admin, cfg.size());
+            admin += cfg;
+            id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, admin, id(mesh).get_node_num());
+            id(mesh_reply).execute("Node Wi-Fi was on, turned it off so Bluetooth works; the node reboots");
+            return;
+          }
+          if (field(config, 3, v, bt)) {  // power
+            uint64_t saving = 0;
+            field(bt, 1, saving, config);
+            id(mesh_reply).execute(saving ? "Node power saving on: Bluetooth sleeps" : "Node power saving off");
+            return;
+          }
+          if (!field(config, 7, v, bt))
+            return;
+          uint64_t enabled = 0, mode = 0, pin = 0;
+          field(bt, 1, enabled, config);
+          field(bt, 2, mode, config);
+          field(bt, 3, pin, config);
+          static const char *const MODES[] = {"random PIN", "fixed PIN", "no PIN"};
+          id(mesh_reply).execute(str_sprintf("Node Bluetooth %s, %s%s", enabled ? "on" : "off",
+                                             mode < 3 ? MODES[mode] : "unknown mode",
+                                             mode == 1 ? (pin == ${mesh_ble_pin} ? ", PIN as set" : ", other PIN") : ""));
 
 canbus:
   # mcu-tracker-v2x (ITS-G5) on the module bus
@@ -174,6 +373,17 @@ canbus:
     rx_pin: GPIO15
     can_id: 0x100
     bit_rate: 500KBPS
+    rx_queue_len: 128  # a MAPEM is ~100-200 frames in a row
+    on_frame:
+      - can_id: 0x1E000000
+        can_id_mask: 0x1F000000
+        use_extended_id: true
+        then:
+          - lambda: |-
+              its_g5_rx::Event event;
+              its_g5_rx::Point own{id(latitude).get_raw_state(), id(longitude).get_raw_state()};
+              if (its_g5_rx::receiver.add(can_id, x.data(), x.size(), own, millis(), event))
+                id(v2x_event).execute(event.text, event.urgent);
 
 i2c:
   - id: system_i2c
@@ -341,7 +551,7 @@ button:
     icon: mdi:power
     entity_category: config
     on_press:
-      - script.execute: power_off
+      - script.execute: power_off_remote
   - platform: template
     name: Buzzer Test
     entity_category: diagnostic
@@ -532,6 +742,21 @@ sensor:
     internal: true
     update_interval: never
 
+# From HA: the text goes to the private mesh channel; "tracker <command>" runs here, as if it came from the mesh
+text:
+  - platform: template
+    name: Mesh Message
+    icon: mdi:message-text
+    mode: text
+    max_length: 200
+    set_action:
+      - lambda: |-
+          if (str_lower_case(x).rfind("tracker ", 0) == 0) {
+            id(mesh_command).execute(x);
+          } else {
+            id(mesh).send_text(x, meshtastic_serial::BROADCAST, ${mesh_channel});
+          }
+
 switch:
   - platform: gpio
     id: modem_powerkey
@@ -555,6 +780,30 @@ switch:
       - modem.send_at: AT+CGPS=1
     turn_off_action:
       - modem.send_at: AT+CGPS=0
+  # Off mutes everything, alerts too; kept over a reboot
+  - platform: template
+    id: buzzer_switch
+    name: Buzzer
+    icon: mdi:volume-high
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_off_action:
+      - rtttl.stop:
+  # Off: the node gives every packet to the app on BLE (one queue for all its clients), we only send. On again after 1 h
+  - platform: template
+    id: mesh_listening
+    name: Mesh Listening
+    icon: mdi:access-point-network
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - script.stop: mesh_listen_again
+      - lambda: id(mesh).set_listening(true);
+    turn_off_action:
+      - lambda: id(mesh).set_listening(false);
+      - script.execute: mesh_listen_again
   - platform: template
     id: wifi_switch
     name: Wi-Fi
@@ -565,6 +814,7 @@ switch:
       - wifi.enable:
     turn_off_action:
       - wifi.disable:
+      - script.execute: network_changed
 
 text_sensor:
   - <<: !include common/text_sensor/version.yaml
@@ -652,9 +902,7 @@ script:
           id: show_message
           header: "POWER OFF"
           text: "Modem is turning off"
-      - rtttl.play:
-          id: buzzer
-          rtttl: "off:d=8,o=6,b=180:e,c"
+      - script.execute: {id: beep, song: "off:d=8,o=6,b=180:e,c"}
       - delay: 300ms  # for the MQTT message
       - modem.send_at: AT+CPOF
       - wait_until:
@@ -666,6 +914,152 @@ script:
       - delay: 3s
       # REG 32H bit 7: power off; the component's shutdown() writes the AXP2101 register
       - lambda: id(pmu_axp).writeRegister(0x32, id(pmu_axp).readRegister(0x32) | 0x80);
+  # The mesh node loses power too, so it gets time to transmit first
+  - id: power_off_remote
+    mode: single
+    then:
+      - lambda: id(mesh_reply).execute("Tracker is powering off");
+      - delay: 5s
+      - script.execute: power_off
+  # The node drops a client's text sent within 2 s of the previous one (Routing error 38)
+  - id: mesh_reply
+    mode: queued
+    max_runs: 10
+    parameters:
+      text: string
+    then:
+      - lambda: |-
+          id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send_text(text, meshtastic_serial::BROADCAST, ${mesh_channel});
+      - delay: 2500ms
+  # Wi-Fi connected or lost for 10 s: tells it and moves MQTT to the network that is the default route now
+  - id: network_changed
+    mode: restart
+    then:
+      - delay: 10s
+      - if:
+          condition:
+            lambda: return wifi::global_wifi_component->is_connected() != id(on_wifi);
+          then:
+            - lambda: |-
+                id(on_wifi) = !id(on_wifi);
+                std::string text = id(on_wifi) ? "Switched to Wi-Fi" : "Switched to LTE";
+                id(show_message).execute("NETWORK", text);
+                id(mesh_reply).execute("Tracker: " + text);
+            - if:
+                condition:
+                  lambda: return !id(mqtt_off);
+                then:
+                  - mqtt.disable:
+                  - delay: 1s
+                  - mqtt.enable:
+  # No MQTT = no data but the modem's own; SMS and alerts still come. On again after a reboot
+  - id: mqtt_stop
+    mode: single
+    then:
+      - lambda: id(mqtt_off) = true;
+      - mqtt.publish: {topic: "mcu-${device}/status", payload: "offline", retain: true}
+      - delay: 300ms
+      - mqtt.disable:
+  # "tracker <command>" in the private channel; other texts are left alone
+  - id: mesh_command
+    mode: queued
+    parameters:
+      text: string
+    then:
+      - lambda: |-
+          std::string cmd = str_lower_case(text);
+          while (!cmd.empty() && isspace((unsigned char) cmd.back()))
+            cmd.pop_back();
+          if (cmd.rfind("tracker ", 0) != 0)
+            return;
+          cmd.erase(0, 8);
+          ESP_LOGI("mesh", "Command: %s", cmd.c_str());
+          if (cmd == "nodelog on" || cmd == "nodelog off") {
+            // The node's log over its serial API (security.debug_log_api_enabled): read, change, write back
+            id(node_log_wanted) = cmd == "nodelog on";
+            id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, std::string{char(5 << 3), char(7)}, id(mesh).get_node_num(), 0, false, true);  // SECURITY_CONFIG
+          } else if (cmd == "ble?") {
+            // AdminMessage.get_config_request (5): BLUETOOTH_CONFIG (6), NETWORK_CONFIG (3), POWER_CONFIG (2);
+            // the answers come to on_packet. Bluetooth does not start while the node's Wi-Fi is on
+            for (char type : {6, 3, 2})
+              id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, std::string{char(5 << 3), type}, id(mesh).get_node_num(), 0, false, true);
+          } else if (cmd == "ble on" || cmd == "ble off") {
+            // The node's Bluetooth for the phone app, fixed PIN; it reboots to apply it. Admin message from its
+            // local client (us): AdminMessage.set_config (34) -> Config.bluetooth (7) -> enabled (1), mode (2)
+            // FIXED_PIN = 1, fixed_pin (3)
+            const bool on = cmd == "ble on";
+            std::string bt{char(1 << 3), char(on), char(2 << 3), char(1), char(3 << 3)};
+            for (uint32_t v = ${mesh_ble_pin}; ; v >>= 7) {
+              bt += char((v & 0x7F) | (v > 0x7F ? 0x80 : 0));
+              if (v <= 0x7F)
+                break;
+            }
+            std::string config{char(7 << 3 | 2), char(bt.size())};
+            config += bt;
+            std::string admin{char(0x92), char(0x02), char(config.size())};  // field 34, wire type 2
+            admin += config;
+            id(mesh_reply).execute(on ? "Turning the node's Bluetooth on, it reboots" : "Turning the node's Bluetooth off, it reboots");
+            id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, admin, id(mesh).get_node_num());  // ADMIN_APP
+          } else if (cmd == "wifi on") {
+            id(mesh_reply).execute("Turning Wi-Fi on");
+            id(wifi_switch).turn_on();
+          } else if (cmd == "wifi off") {
+            id(mesh_reply).execute("Turning Wi-Fi off");
+            id(wifi_switch).turn_off();
+          } else if (cmd == "mqtt on") {
+            id(mesh_reply).execute("MQTT on");
+            id(mqtt_off) = false;
+            id(mqtt_client).enable();
+          } else if (cmd == "mqtt off") {
+            id(mesh_reply).execute("MQTT off");
+            id(mqtt_stop).execute();
+          } else if (cmd == "buzzer on") {
+            id(mesh_reply).execute("Buzzer on");
+            id(buzzer_switch).turn_on();
+          } else if (cmd == "buzzer off") {
+            id(mesh_reply).execute("Buzzer off");
+            id(buzzer_switch).turn_off();
+          } else if (cmd == "phone") {
+            id(mesh_reply).execute("Leaving the node to the phone for 1 h, commands work again after that");
+            id(mesh_listening).turn_off();
+          } else if (cmd == "poweroff") {
+            id(power_off_remote).execute();
+          } else if (cmd == "status") {
+            id(mesh_reply).execute(str_sprintf("LTE data %.0f kB since boot, on %s, MQTT %s, buzzer %s, battery %.0f%%, V2X in range: %s",
+                                               ppp_bytes::total_kb(), id(on_wifi) ? "Wi-Fi" : "LTE",
+                                               id(mqtt_off) ? "off" : id(mqtt_client).is_connected() ? "on" : "connecting",
+                                               id(buzzer_switch).state ? "on" : "off",
+                                               id(battery).state,
+                                               its_g5_rx::receiver.in_range(millis()).c_str()));
+          } else {
+            id(mesh_reply).execute("tracker wifi on/off, mqtt on/off, buzzer on/off, ble on/off/?, nodelog on/off, phone, status, poweroff");
+          }
+  - id: mesh_listen_again
+    mode: restart
+    then:
+      - delay: 1h
+      - switch.turn_on: mesh_listening
+  # A DENM warning or a vehicle with lights / siren on, once per event (its_g5_rx). Signatures are not verified
+  - id: v2x_event
+    mode: queued
+    parameters:
+      text: string
+      urgent: bool
+    then:
+      - lambda: |-
+          ESP_LOGW("v2x", "%s", text.c_str());
+          if (urgent) {
+            id(play_alert).execute();
+          } else {
+            id(beep).execute("v2x:d=16,o=6,b=180:c");
+          }
+          id(show_message).execute("V2X", text);
+          // The mesh is slow and shared: less urgent ones at most once a minute
+          static uint32_t last = 0;
+          if (!urgent && last != 0 && millis() - last < 60000)
+            return;
+          last = millis();
+          id(mesh_reply).execute("V2X: " + text);
   # A cell broadcast page; repeats of a message are dropped by the receiver
   - id: cell_broadcast_urc
     mode: queued
@@ -692,7 +1086,7 @@ script:
           id(show_message).execute(header, text);
           // A mesh text holds about 230 B; the header goes into the first part
           for (auto &part : cell_broadcast::split(header + ": " + text, 200, false, false))
-            id(mesh).send_text(part, meshtastic_serial::BROADCAST, ${mesh_channel});
+            id(mesh_reply).execute(part);  // 2.5 s apart, the node drops faster ones
   # Message on the OLED, 6 rows at a time, 10 s each; a newer one replaces it
   - id: show_message
     mode: restart
@@ -715,11 +1109,18 @@ script:
                 if (lines.empty())
                   id(message_header).clear();
       - component.update: oled
+  # Every sound goes through here
+  - id: beep
+    mode: queued
+    parameters:
+      song: string
+    then:
+      - lambda: |-
+          if (id(buzzer_switch).state)
+            id(buzzer).play(song);
   - id: play_alert
     then:
-      - rtttl.play:
-          id: buzzer
-          rtttl: "alert:d=8,o=7,b=180:e,p,e,p,e"
+      - script.execute: {id: beep, song: "alert:d=8,o=7,b=180:e,p,e,p,e"}
   # Latitude and longitude change in the same poll; one message for both
   - id: publish_location
     mode: restart
@@ -762,6 +1163,20 @@ globals:
   - id: still_minutes
     type: int
     initial_value: "0"
+  - id: sent_ids  # our last packets, for on_ack
+    type: std::array<uint32_t, 8>
+  - id: sent_index
+    type: uint8_t
+    initial_value: "0"
+  - id: node_log_wanted  # -1 nothing asked, 0 off, 1 on
+    type: int
+    initial_value: "-1"
+  - id: on_wifi
+    type: bool
+    initial_value: "false"
+  - id: mqtt_off  # by a mesh command
+    type: bool
+    initial_value: "false"
   - id: parked
     type: bool
     initial_value: "false"
@@ -787,6 +1202,13 @@ interval:
           cell_broadcast::Message m;
           while (cell_broadcast::receiver.flush(millis(), m))
             id(cell_broadcast_alert).execute(m.id, m.text);
+  # The node's Wi-Fi keeps its Bluetooth off; the answer to this turns it off (on_packet of meshtastic_serial)
+  - interval: 24h
+    startup_delay: 60s
+    then:
+      - lambda: |-
+          if (id(mesh).is_connected())
+            id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, std::string{char(5 << 3), char(3)}, id(mesh).get_node_num(), 0, false, true);
   # Ping for the V2X sensor, type 0x00 of the ITS-G5 protocol (home-gitops docs/canopen-nodes.adoc)
   - interval: 10s
     then:
@@ -821,17 +1243,6 @@ interval:
               float in = id(battery_charge_current).state, out = id(battery_discharge_current).state;  // NAN is 0 A
               return ((std::isnan(in) ? 0 : in) - (std::isnan(out) ? 0 : out)) * 1000;
             ch2_voltage: !lambda return id(vbus_voltage).state;
-  # Data used since boot, as text (Meshtastic has no field for it), only when it grew by 10 kB
-  - interval: 1h
-    startup_delay: 5min
-    then:
-      - lambda: |-
-          static float sent = 0;
-          float kb = ppp_bytes::total_kb();
-          if (kb - sent < 10)
-            return;
-          sent = kb;
-          id(mesh).send_text(str_sprintf("LTE data: %.0f kB since boot", kb), meshtastic_serial::BROADCAST, ${mesh_channel});
   # Saves the GNSS current while parked; the speed comes from GNSS, the board has no accelerometer
   - interval: 60s
     then:
