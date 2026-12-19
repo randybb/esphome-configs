@@ -52,7 +52,6 @@ esphome:
     - -Wl,--wrap=ppp_input  # ppp_bytes.h counts the received bytes there
   includes:
     - common/ppp_bytes.h  # ppp_bytes:: counts the PPP link's bytes for the Data Used sensor
-    - common/cell_broadcast.h  # cell_broadcast:: decodes EU-Alert PDUs, splits text
     - common/its_g5/can_rx.h  # its_g5_rx:: V2X warnings and stations in range from mcu-tracker-v2x
   friendly_name: ${name}
   area: ${area}
@@ -138,7 +137,7 @@ external_components:
     components: [axp192]
     refresh: 1h
   - source: github://randybb/esphome-components
-    components: [meshtastic_serial]
+    components: [meshtastic_serial, cell_broadcast]
     refresh: 1h
 
 logger:
@@ -250,23 +249,21 @@ meshtastic_serial:
             return;
           if (!field(payload, 6, v, config))  // get_config_response
             return;
-          if (field(config, 8, v, bt)) {  // security: with the private key, as the answer goes to us, its local client
-            if (id(node_log_wanted) < 0)
-              return;
-            std::string security;
-            for (size_t i = 0; i < bt.size();) {  // all but debug_log_api_enabled (6)
+          // The fields of a config message but `skip`; false if it is damaged
+          auto without = [](const std::vector<uint8_t> &m, std::initializer_list<uint32_t> skip, std::string &out) {
+            for (size_t i = 0; i < m.size();) {
               const size_t start = i;
               uint64_t key = 0, n = 0;
-              for (int sh = 0; i < bt.size(); sh += 7) {
-                key |= uint64_t(bt[i] & 0x7F) << sh;
-                if (!(bt[i++] & 0x80))
+              for (int sh = 0; i < m.size(); sh += 7) {
+                key |= uint64_t(m[i] & 0x7F) << sh;
+                if (!(m[i++] & 0x80))
                   break;
               }
               const int wire = key & 7;
               if (wire == 0 || wire == 2) {
-                for (int sh = 0; i < bt.size(); sh += 7) {
-                  n |= uint64_t(bt[i] & 0x7F) << sh;
-                  if (!(bt[i++] & 0x80))
+                for (int sh = 0; i < m.size(); sh += 7) {
+                  n |= uint64_t(m[i] & 0x7F) << sh;
+                  if (!(m[i++] & 0x80))
                     break;
                 }
                 if (wire == 2)
@@ -274,25 +271,65 @@ meshtastic_serial:
               } else {
                 i += wire == 5 ? 4 : 8;
               }
-              if (i > bt.size())
-                return;  // damaged, nothing sent
-              if ((key >> 3) != 6)
-                security.append(bt.begin() + start, bt.begin() + i);
+              if (i > m.size())
+                return false;
+              if (std::find(skip.begin(), skip.end(), uint32_t(key >> 3)) == skip.end())
+                out.append(m.begin() + start, m.begin() + i);
             }
-            if (id(node_log_wanted) == 1)
-              security += std::string{char(6 << 3), char(1)};
+            return true;
+          };
+          // AdminMessage.set_config (34) -> Config.<field>; the node reboots to apply it
+          auto set_config = [](uint32_t field_number, const std::string &body) {
             auto put_len = [](std::string &out, size_t n) {
               for (; n > 0x7F; n >>= 7)
                 out += char((n & 0x7F) | 0x80);
               out += char(n);
             };
-            std::string cfg{char(8 << 3 | 2)};
-            put_len(cfg, security.size());
-            cfg += security;
+            std::string cfg{char(field_number << 3 | 2)};
+            put_len(cfg, body.size());
+            cfg += body;
             std::string admin{char(0x92), char(0x02)};
             put_len(admin, cfg.size());
             admin += cfg;
             id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, admin, id(mesh).get_node_num());
+          };
+          if (field(config, 6, v, bt)) {  // lora
+            uint64_t preset = 0, use_preset = 0;
+            field(bt, 1, use_preset, config);
+            field(bt, 2, preset, config);
+            const auto &enums = id(preset_enums);
+            const auto shown = std::find(enums.begin(), enums.end(), preset);
+            const char *name = use_preset && shown != enums.end() ? id(mesh_preset).option_at(shown - enums.begin()) : "custom";
+            const int wanted = id(lora_preset_wanted);
+            id(lora_preset_wanted) = -1;
+            if (wanted < 0 || (use_preset && int(preset) == wanted)) {
+              if (use_preset && shown != enums.end())
+                id(mesh_preset).publish_state(size_t(shown - enums.begin()));
+              if (wanted != -1)  // asked for
+                id(mesh_reply).execute(str_sprintf("Node preset %s", name));
+              return;
+            }
+            // The same LoRa config with use_preset (1) and modem_preset (2) set; channel_num (11) dropped, so the
+            // preset's default frequency slot, the one other nodes on that preset use. Region, hop limit, ... kept
+            std::string lora;
+            if (!without(bt, {1, 2, 11}, lora))
+              return;
+            lora += std::string{char(1 << 3), char(1), char(2 << 3), char(wanted)};
+            set_config(6, lora);
+            const size_t index = std::find(enums.begin(), enums.end(), uint8_t(wanted)) - enums.begin();
+            id(mesh_preset).publish_state(index);
+            id(mesh_reply).execute(str_sprintf("Node preset %s -> %s, the node reboots", name, id(mesh_preset).option_at(index)));
+            return;
+          }
+          if (field(config, 8, v, bt)) {  // security: with the private key, as the answer goes to us, its local client
+            if (id(node_log_wanted) < 0)
+              return;
+            std::string security;  // all but debug_log_api_enabled (6)
+            if (!without(bt, {6}, security))
+              return;
+            if (id(node_log_wanted) == 1)
+              security += std::string{char(6 << 3), char(1)};
+            set_config(8, security);
             id(mesh_reply).execute(id(node_log_wanted) == 1 ? "Node log to MQTT on, the node reboots"
                                                             : "Node log off, the node reboots");
             id(node_log_wanted) = -1;
@@ -306,45 +343,11 @@ meshtastic_serial:
               return;
             }
             // Bluetooth does not start while the node's Wi-Fi is on: the same network config back without
-            // wifi_enabled (1), so false; the node reboots. AdminMessage.set_config (34) -> Config.network (4)
-            auto put_len = [](std::string &out, size_t n) {
-              for (; n > 0x7F; n >>= 7)
-                out += char((n & 0x7F) | 0x80);
-              out += char(n);
-            };
+            // wifi_enabled (1), so false
             std::string network;
-            for (size_t i = 0; i < bt.size();) {
-              const size_t start = i;
-              uint64_t key = 0, n = 0;
-              for (int sh = 0; i < bt.size(); sh += 7) {
-                key |= uint64_t(bt[i] & 0x7F) << sh;
-                if (!(bt[i++] & 0x80))
-                  break;
-              }
-              const int wire = key & 7;
-              if (wire == 0 || wire == 2) {
-                for (int sh = 0; i < bt.size(); sh += 7) {
-                  n |= uint64_t(bt[i] & 0x7F) << sh;
-                  if (!(bt[i++] & 0x80))
-                    break;
-                }
-                if (wire == 2)
-                  i += n;
-              } else {
-                i += wire == 5 ? 4 : 8;
-              }
-              if (i > bt.size())
-                return;  // damaged, nothing sent
-              if ((key >> 3) != 1)
-                network.append(bt.begin() + start, bt.begin() + i);
-            }
-            std::string cfg{char(4 << 3 | 2)};
-            put_len(cfg, network.size());
-            cfg += network;
-            std::string admin{char(0x92), char(0x02)};
-            put_len(admin, cfg.size());
-            admin += cfg;
-            id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, admin, id(mesh).get_node_num());
+            if (!without(bt, {1}, network))
+              return;
+            set_config(4, network);
             id(mesh_reply).execute("Node Wi-Fi was on, turned it off so Bluetooth works; the node reboots");
             return;
           }
@@ -415,9 +418,8 @@ modem:
     - AT+CGPSXE=1
     - AT+CGPSXDAUTO=1
   on_connect:
-    # SMS and cell broadcasts (EU-Alert / CMAS channels 4370-4395, tests 4380-4382 included) as URCs in
-    # PDU mode, raw to MQTT. Needs the SIM, so not in init_at (SIM still off there); one line, send_at has one slot
-    - modem.send_at: AT+CMGF=0;+CSCB=0,"4370-4395";+CNMI=2,2,2,0,0
+    # Again here: a SIM restart (AT+CFUN=1,1) forgets it and the operator stays the same
+    - script.execute: cell_broadcast_subscribe
     - delay: 2s
     # Survives an ESP reboot without a modem power cycle; the modem answers ERROR if GNSS already runs
     - if:
@@ -757,6 +759,29 @@ text:
             id(mesh).send_text(x, meshtastic_serial::BROADCAST, ${mesh_channel});
           }
 
+# EU-Alert / CMAS (4370-4399, tests included) from the modem's +CBM URCs, decoded, pages joined, repeats dropped
+cell_broadcast:
+  id: eu_alert
+  on_message:
+    - script.execute:
+        id: cell_broadcast_alert
+        channel: !lambda return message.id;
+        text: !lambda return message.text;
+
+select:
+  # The node's LoRa preset (MediumFast in Prague); a change reboots the node. Also "tracker preset <name>"
+  - platform: template
+    id: mesh_preset
+    name: Mesh Preset
+    icon: mdi:radio-tower
+    entity_category: config
+    options: [LongFast, LongModerate, MediumSlow, MediumFast, ShortSlow, ShortFast, ShortTurbo]
+    set_action:
+      - lambda: |-
+          auto index = id(mesh_preset).index_of(x.c_str(), x.size());
+          if (index.has_value())
+            id(mesh_get_preset).execute(id(preset_enums)[*index]);
+
 switch:
   - platform: gpio
     id: modem_powerkey
@@ -845,7 +870,7 @@ text_sensor:
         - lambda: |-
             // +CMT: / +CBM: header, line feed, PDU in hex; raw to HA, +CBM decoded here too
             if (x.rfind("+CBM:", 0) == 0)
-              id(cell_broadcast_urc).execute(x);
+              id(eu_alert).add(x);
             if (x.rfind("+CMT:", 0) == 0 || x.rfind("+CBM:", 0) == 0) {
               id(mqtt_client).publish(x[3] == 'T' ? "mcu-${device}/sms" : "mcu-${device}/cell_broadcast", x, 1, true);
               return;
@@ -853,8 +878,10 @@ text_sensor:
             // +CPSI: <system mode>,<operation mode>[,<MCC>-<MNC>,...]
             char op[16];
             if (sscanf(x.c_str(), "+CPSI: %*[^,],%*[^,],%15[^,]", op) == 1) {
-              if (id(modem_operator).state != op)
+              if (id(modem_operator).state != op) {
                 id(modem_operator).publish_state(op);
+                id(cell_broadcast_subscribe).execute();  // registered: the SIM is ready, data or not
+              }
               return;
             }
             // +CGNSSINFO: <mode>,<satellite counts>,<ddmm.mmmmmm>,<N/S>,<dddmm.mmmmmm>,<E/W>,<date>,<UTC time>,
@@ -978,6 +1005,20 @@ script:
             // The node's log over its serial API (security.debug_log_api_enabled): read, change, write back
             id(node_log_wanted) = cmd == "nodelog on";
             id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, std::string{char(5 << 3), char(7)}, id(mesh).get_node_num(), 0, false, true);  // SECURITY_CONFIG
+          } else if (cmd == "preset") {
+            id(mesh_get_preset).execute(-2);
+          } else if (cmd.rfind("preset ", 0) == 0) {
+            const std::string want = cmd.substr(7);
+            int preset = -1;
+            for (size_t i = 0; i < id(preset_enums).size(); i++) {
+              if (str_lower_case(id(mesh_preset).option_at(i)) == want)
+                preset = id(preset_enums)[i];
+            }
+            if (preset < 0) {
+              id(mesh_reply).execute("tracker preset longfast/longmoderate/mediumslow/mediumfast/shortslow/shortfast/shortturbo");
+            } else {
+              id(mesh_get_preset).execute(preset);
+            }
           } else if (cmd == "ble?") {
             // AdminMessage.get_config_request (5): BLUETOOTH_CONFIG (6), NETWORK_CONFIG (3), POWER_CONFIG (2);
             // the answers come to on_packet. Bluetooth does not start while the node's Wi-Fi is on
@@ -1032,8 +1073,16 @@ script:
                                                id(battery).state,
                                                its_g5_rx::receiver.in_range(millis()).c_str()));
           } else {
-            id(mesh_reply).execute("tracker wifi on/off, mqtt on/off, buzzer on/off, ble on/off/?, nodelog on/off, phone, status, poweroff");
+            id(mesh_reply).execute("tracker wifi on/off, mqtt on/off, buzzer on/off, ble on/off/?, preset [name], nodelog on/off, phone, status, poweroff");
           }
+  # Reads the node's LoRa config; on_packet sets the preset (enum) or reports it (-2) or only publishes it (-1)
+  - id: mesh_get_preset
+    parameters:
+      preset: int
+    then:
+      - lambda: |-
+          id(lora_preset_wanted) = preset;
+          id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, std::string{char(5 << 3), char(5)}, id(mesh).get_node_num(), 0, false, true);  // LORA_CONFIG
   - id: mesh_listen_again
     mode: restart
     then:
@@ -1060,16 +1109,12 @@ script:
             return;
           last = millis();
           id(mesh_reply).execute("V2X: " + text);
-  # A cell broadcast page; repeats of a message are dropped by the receiver
-  - id: cell_broadcast_urc
-    mode: queued
-    parameters:
-      urc: string
+  # SMS and cell broadcasts (the channels of eu_alert) as URCs in PDU mode. Needs the SIM, so not in init_at
+  # (SIM still off there); one line, send_at has one slot
+  - id: cell_broadcast_subscribe
     then:
-      - lambda: |-
-          cell_broadcast::Message m;
-          if (cell_broadcast::receiver.add(urc, millis(), m))
-            id(cell_broadcast_alert).execute(m.id, m.text);
+      - modem.send_at: !lambda |-
+          return std::string("AT+CMGF=0;+CSCB=0,\"") + id(eu_alert).get_channels() + "\";+CNMI=2,2,2,0,0";
   # Beeps, shows the alert and sends it to the private mesh channel
   - id: cell_broadcast_alert
     mode: queued
@@ -1168,6 +1213,13 @@ globals:
   - id: sent_index
     type: uint8_t
     initial_value: "0"
+  - id: lora_preset_wanted  # modem_preset to set, -1 publish only, -2 report to the mesh
+    type: int
+    initial_value: "-1"
+  # modem_preset of the Mesh Preset options, in their order
+  - id: preset_enums
+    type: std::array<uint8_t, 7>
+    initial_value: "{0, 7, 3, 4, 5, 6, 8}"
   - id: node_log_wanted  # -1 nothing asked, 0 off, 1 on
     type: int
     initial_value: "-1"
@@ -1194,14 +1246,11 @@ interval:
             return;
           id(pmu_axp).writeRegister(0x46, 1);
           id(power_off).execute();
-  # Counts the PPP link from its first seconds; an alert with a lost page still goes out
+  # Counts the PPP link from its first seconds
   - interval: 5s
     then:
       - lambda: |-
           ppp_bytes::hook();
-          cell_broadcast::Message m;
-          while (cell_broadcast::receiver.flush(millis(), m))
-            id(cell_broadcast_alert).execute(m.id, m.text);
   # The node's Wi-Fi keeps its Bluetooth off; the answer to this turns it off (on_packet of meshtastic_serial)
   - interval: 24h
     startup_delay: 60s
@@ -1209,6 +1258,13 @@ interval:
       - lambda: |-
           if (id(mesh).is_connected())
             id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send(6, std::string{char(5 << 3), char(3)}, id(mesh).get_node_num(), 0, false, true);
+      # and the preset for Mesh Preset; the node refuses admin messages closer than 2 s
+      - delay: 3s
+      - if:
+          condition:
+            lambda: return id(mesh).is_connected();
+          then:
+            - script.execute: {id: mesh_get_preset, preset: -1}
   # Ping for the V2X sensor, type 0x00 of the ITS-G5 protocol (home-gitops docs/canopen-nodes.adoc)
   - interval: 10s
     then:
