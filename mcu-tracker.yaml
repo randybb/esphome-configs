@@ -48,10 +48,7 @@ substitutions:
 
 esphome:
   name: mcu-${device}
-  build_flags:
-    - -Wl,--wrap=ppp_input  # ppp_bytes.h counts the received bytes there
   includes:
-    - common/ppp_bytes.h  # ppp_bytes:: counts the PPP link's bytes for the Data Used sensor
     - common/its_g5/can_rx.h  # its_g5_rx:: V2X warnings and stations in range from mcu-tracker-v2x
   friendly_name: ${name}
   area: ${area}
@@ -79,7 +76,7 @@ esphome:
             binary_sensor.is_on: modem_status
           timeout: 30s
       - logger.log: modem on
-      - modem.enable
+      - switch.turn_on: lte_switch
 
 esp32:
   variant: esp32
@@ -137,7 +134,7 @@ external_components:
     components: [axp192]
     refresh: 1h
   - source: github://randybb/esphome-components
-    components: [meshtastic_serial, cell_broadcast]
+    components: [meshtastic_serial, cell_broadcast, ppp_data]
     refresh: 1h
 
 logger:
@@ -401,6 +398,7 @@ axp192:
 
 modem:
   id: atmodem
+  reboot_timeout: 0s
   rx_pin: 26
   tx_pin: 27
   model: SIM7600
@@ -431,6 +429,7 @@ modem:
 # API is unreachable over LTE, the tracker has to talk MQTT
 mqtt:
   id: mqtt_client
+  reboot_timeout: 0s
   broker: !secret mqtt_ext
   # Own user, so the broker ACL can limit it to its own topics
   username: !secret mqtt_tracker_username
@@ -678,23 +677,16 @@ sensor:
       entity_category: diagnostic
       filters:
         - heartbeat: ${report_interval}
-  # IP bytes in + out over PPP since boot (common/ppp_bytes.h), to check O2's bill: it bills per day
+  # IP bytes in + out over PPP since boot, to check O2's bill: it bills per day
   # by tier, so HA's statistics (total_increasing, resets on boot) give the MB per day
-  - platform: template
-    id: data_used
-    name: Data Used
-    entity_category: diagnostic
-    unit_of_measurement: kB
-    device_class: data_size
-    state_class: total_increasing
-    accuracy_decimals: 0
-    update_interval: 60s
-    lambda: |-
-      return ppp_bytes::total_kb();
-    filters:
-      - or:
-          - heartbeat: ${report_interval}
-          - delta: 1024
+  - platform: ppp_data
+    total:
+      id: data_used
+      name: Data Used
+      filters:
+        - or:
+            - heartbeat: ${report_interval}
+            - delta: 1000
   # Filled from the +CGNSSINFO URC. lat/lon deltas are ~50 m at 48° N
   - platform: template
     id: latitude
@@ -829,6 +821,20 @@ switch:
     turn_off_action:
       - lambda: id(mesh).set_listening(false);
       - script.execute: mesh_listen_again
+  - platform: template
+    id: lte_switch
+    name: LTE Data
+    icon: mdi:signal-4g
+    entity_category: config
+    optimistic: true
+    restore_mode: DISABLED  # always on after a boot, but on_boot turns it on once the modem is up
+    turn_on_action:
+      - script.stop: lte_data_off
+      - modem.enable:
+      - script.execute: network_changed
+    turn_off_action:
+      - script.execute: lte_data_off
+      - script.execute: network_changed
   - platform: template
     id: wifi_switch
     name: Wi-Fi
@@ -965,11 +971,17 @@ script:
       - delay: 10s
       - if:
           condition:
-            lambda: return wifi::global_wifi_component->is_connected() != id(on_wifi);
+            lambda: |-
+              // No state until the modem is up after a boot: not off
+              const bool lte = id(lte_switch).state || !id(lte_switch).has_state();
+              const int now = wifi::global_wifi_component->is_connected() ? 1 : lte ? 0 : 2;
+              const bool changed = now != id(net_in_use);
+              id(net_in_use) = now;
+              return changed;
           then:
             - lambda: |-
-                id(on_wifi) = !id(on_wifi);
-                std::string text = id(on_wifi) ? "Switched to Wi-Fi" : "Switched to LTE";
+                static const char *const TEXTS[] = {"Switched to LTE", "Switched to Wi-Fi", "No network"};
+                std::string text = TEXTS[id(net_in_use)];
                 id(show_message).execute("NETWORK", text);
                 id(mesh_reply).execute("Tracker: " + text);
             - if:
@@ -979,6 +991,27 @@ script:
                   - mqtt.disable:
                   - delay: 1s
                   - mqtt.enable:
+  # No PPP, but the modem stays registered: modem.disable also turns the radio and the SIM off (AT+CFUN=0), and
+  # EU-Alert and SMS need them
+  - id: lte_data_off
+    mode: restart
+    then:
+      - modem.disable:
+      - wait_until:
+          condition:
+            lambda: return id(atmodem).is_disabled();
+          timeout: 60s
+      - lambda: id(modem_operator).publish_state("");  # the next +CPSI subscribes the channels again
+      - delay: 2s  # the SIM7600 refuses CFUN=1 right after CFUN=0
+      - lambda: id(atmodem).send_at("AT+CFUN=1", 10000);
+      - delay: 10s
+      - script.execute: cell_broadcast_subscribe
+      - delay: 2s
+      - if:
+          condition:
+            switch.is_on: gnss_switch
+          then:
+            - modem.send_at: AT+CGPS=1
   # No MQTT = no data but the modem's own; SMS and alerts still come. On again after a reboot
   - id: mqtt_stop
     mode: single
@@ -1047,6 +1080,12 @@ script:
           } else if (cmd == "wifi off") {
             id(mesh_reply).execute("Turning Wi-Fi off");
             id(wifi_switch).turn_off();
+          } else if (cmd == "lte on") {
+            id(mesh_reply).execute("Turning LTE data on");
+            id(lte_switch).turn_on();
+          } else if (cmd == "lte off") {
+            id(mesh_reply).execute("Turning LTE data off, alerts and SMS still come");
+            id(lte_switch).turn_off();
           } else if (cmd == "mqtt on") {
             id(mesh_reply).execute("MQTT on");
             id(mqtt_off) = false;
@@ -1067,13 +1106,13 @@ script:
             id(power_off_remote).execute();
           } else if (cmd == "status") {
             id(mesh_reply).execute(str_sprintf("LTE data %.0f kB since boot, on %s, MQTT %s, buzzer %s, battery %.0f%%, V2X in range: %s",
-                                               ppp_bytes::total_kb(), id(on_wifi) ? "Wi-Fi" : "LTE",
+                                               id(data_used).get_raw_state(), id(net_in_use) == 1 ? "Wi-Fi" : id(net_in_use) == 0 ? "LTE" : "no network",
                                                id(mqtt_off) ? "off" : id(mqtt_client).is_connected() ? "on" : "connecting",
                                                id(buzzer_switch).state ? "on" : "off",
                                                id(battery).state,
                                                its_g5_rx::receiver.in_range(millis()).c_str()));
           } else {
-            id(mesh_reply).execute("tracker wifi on/off, mqtt on/off, buzzer on/off, ble on/off/?, preset [name], nodelog on/off, phone, status, poweroff");
+            id(mesh_reply).execute("tracker wifi on/off, lte on/off, mqtt on/off, buzzer on/off, ble on/off/?, preset [name], nodelog on/off, phone, status, poweroff");
           }
   # Reads the node's LoRa config; on_packet sets the preset (enum) or reports it (-2) or only publishes it (-1)
   - id: mesh_get_preset
@@ -1223,9 +1262,9 @@ globals:
   - id: node_log_wanted  # -1 nothing asked, 0 off, 1 on
     type: int
     initial_value: "-1"
-  - id: on_wifi
-    type: bool
-    initial_value: "false"
+  - id: net_in_use  # 0 LTE, 1 Wi-Fi, 2 none
+    type: int
+    initial_value: "0"
   - id: mqtt_off  # by a mesh command
     type: bool
     initial_value: "false"
@@ -1246,11 +1285,6 @@ interval:
             return;
           id(pmu_axp).writeRegister(0x46, 1);
           id(power_off).execute();
-  # Counts the PPP link from its first seconds
-  - interval: 5s
-    then:
-      - lambda: |-
-          ppp_bytes::hook();
   # The node's Wi-Fi keeps its Bluetooth off; the answer to this turns it off (on_packet of meshtastic_serial)
   - interval: 24h
     startup_delay: 60s
@@ -1349,14 +1383,23 @@ display:
       }
       it.printf(0, 0, id(font_small), "%s %s", id(modem_network).has_state() ? id(modem_network).state.c_str() : "--",
                 id(modem_operator).state.c_str());
-      if (id(modem_rssi).has_state() && !std::isnan(id(modem_rssi).state))
+      if (id(atmodem).is_connected() && id(modem_rssi).has_state() && !std::isnan(id(modem_rssi).state))
         it.printf(127, 0, id(font_small), TextAlign::TOP_RIGHT, "%.0f dBm", id(modem_rssi).state);
-      it.printf(0, 16, id(font_small), "PPP: %s", id(atmodem).is_connected() ? "OK" : "--");
-      it.printf(127, 16, id(font_small), TextAlign::TOP_RIGHT, "MQTT: %s", id(mqtt_client)->is_connected() ? "OK" : "--");
-      if (std::isnan(id(latitude).state))
-        it.printf(0, 32, id(font_small), "GNSS: no fix");
-      else
-        it.printf(0, 32, id(font_small), "%.5f %.5f", id(latitude).state, id(longitude).state);
+      // The two middle rows take turns, 6 s each
+      const bool lte_off = id(lte_switch).has_state() && !id(lte_switch).state;
+      if (millis() / 6000 % 2 == 0) {
+        it.printf(0, 16, id(font_small), "PPP: %s", id(atmodem).is_connected() ? "OK" : lte_off ? "off" : "--");
+        it.printf(127, 16, id(font_small), TextAlign::TOP_RIGHT, "MQTT: %s", id(mqtt_client)->is_connected() ? "OK" : "--");
+        if (std::isnan(id(latitude).state))
+          it.printf(0, 32, id(font_small), "GNSS: no fix");
+        else
+          it.printf(0, 32, id(font_small), "%.5f %.5f", id(latitude).state, id(longitude).state);
+      } else {
+        it.printf(0, 16, id(font_small), "Wi-Fi: %s", !id(wifi_switch).state ? "off"
+                  : wifi::global_wifi_component->is_connected() ? "OK" : "on, --");
+        it.printf(0, 32, id(font_small), "Mesh: %s",
+                  id(mesh_preset).has_state() ? id(mesh_preset).current_option().c_str() : "--");
+      }
       auto now = id(sntp_time).now();
       if (now.is_valid())
         it.strftime(0, 48, id(font_small), "%H:%M", now);
