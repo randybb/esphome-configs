@@ -769,6 +769,20 @@ sms:
         retain: true
         payload: !lambda |-
           return sms.sender + " (" + sms.time + "): " + sms.text;
+    # Only the start on the OLED (one screen), the whole text is in HA
+    - script.execute: {id: beep, song: "sms:d=16,o=6,b=180:e,c"}
+    - script.execute:
+        id: show_message
+        header: !lambda return "SMS " + sms.sender;
+        text: !lambda |-
+          std::string t = sms.text;
+          if (t.size() > 100) {
+            size_t n = 100;
+            while (n > 0 && (t[n] & 0xC0) == 0x80)  // not inside a UTF-8 character
+              n--;
+            t = t.substr(0, n) + "...";
+          }
+          return t;
 
 select:
   # The node's LoRa preset (MediumFast in Prague); a change reboots the node. Also "tracker preset <name>"
@@ -869,6 +883,12 @@ text_sensor:
     id: modem_network
     name: Modem Network
     entity_category: diagnostic
+    update_interval: never
+  # Last V2X event (its_g5_rx), its history in HA is the log of what mcu-tracker-v2x received
+  - platform: template
+    id: v2x_last
+    name: V2X Event
+    icon: mdi:car-connected
     update_interval: never
   # The operator comes from the +CPSI URC, the position from +CGNSSINFO; the component has sensors for neither
   - platform: modem
@@ -1149,6 +1169,7 @@ script:
     then:
       - lambda: |-
           ESP_LOGW("v2x", "%s", text.c_str());
+          id(v2x_last).publish_state(text);
           if (urgent) {
             id(play_alert).execute();
           } else {
