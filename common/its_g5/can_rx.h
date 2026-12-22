@@ -1,7 +1,7 @@
 #pragma once
 // ITS-G5 frames from the CAN (can_tx.h on the other side, protocol in home-gitops docs/canopen-nodes.adoc,
 // section "ITS-G5 prijímač") -> what is worth telling: DENM warnings and vehicles with a light bar or siren
-// on, each once, and the stations in range.
+// on, each once, the first message of each type from a station (a log) and the stations in range.
 // The messages are ASN.1 UPER. Only the beginning of a DENM (EN 302 637-3 and TS 103 831, the same bits
 // there) and of a CAM (EN 302 637-2, TS 103 900) is decoded. Signatures are not verified.
 
@@ -147,7 +147,8 @@ inline bool parse_special_vehicle(Bits b, unsigned path_bits, Cam &out) {
   return true;
 }
 
-// True if the CAM tells the light bar's state; most CAMs don't, they carry the container every 500 ms
+// True if the CAM tells the vehicle's role (low frequency container, every 500 ms); the light bar's state
+// comes with it when the special vehicle container is there too
 inline bool parse_cam(const uint8_t *data, size_t size, Cam &out) {
   Bits b{data, size};
   b.skip(8);
@@ -160,7 +161,7 @@ inline bool parse_cam(const uint8_t *data, size_t size, Cam &out) {
     return false;  // extended basic container
   out.station_type = b.get(8);
   out.position = get_position(b);
-  if (!has_low || !has_special || b.get(1) || b.get(1))  // high frequency container: extension, RSU
+  if (!has_low || b.get(1) || b.get(1))  // high frequency container: extension, RSU
     return false;
   const uint8_t optional = b.get(7);
   b.skip(19 + 21 + 2 + 13 + 6 + 16 + 14);  // heading, speed, direction, length, width, acceleration, curvature
@@ -181,9 +182,13 @@ inline bool parse_cam(const uint8_t *data, size_t size, Cam &out) {
     return false;  // low frequency container added later
   out.role = b.get(4);
   b.skip(8);  // exteriorLights
+  if (!b.ok)
+    return false;
   // TS 103 900 limits the path history to 23 points, so its count is shorter, and the protocol version is
   // the same: the one whose container fits the role is right
-  return b.ok && (parse_special_vehicle(b, 6, out) || parse_special_vehicle(b, 5, out));
+  if (has_special && !parse_special_vehicle(b, 6, out))
+    parse_special_vehicle(b, 5, out);
+  return true;
 }
 
 inline const char *cause_name(uint8_t cause) {
@@ -243,7 +248,29 @@ inline std::string direction(const Point &from, const Point &to) {
 struct Event {
   std::string text;
   bool urgent{false};
+  bool log{false};  // only for the log (MQTT), nothing to show
 };
+
+inline const char *type_name(uint8_t type) {
+  switch (type) {
+    case 1: return "pedestrian";
+    case 2: return "cyclist";
+    case 4: return "motorcycle";
+    case 5: return "car";
+    case 6: return "bus";
+    case 7: return "van";
+    case 8: return "truck";
+    case 10: return "special";
+    case 11: return "tram";
+    case 15: return "RSU";
+    default: return nullptr;
+  }
+}
+
+inline const char *port_name(uint16_t port) {
+  static const char *const NAMES[] = {"CAM", "DENM", "MAPEM", "SPATEM", "SAEM", "IVIM", "SREM", "SSEM", "CPM"};
+  return port >= 2001 && port <= 2009 ? NAMES[port - 2001] : nullptr;
+}
 
 class Receiver {
  public:
@@ -253,6 +280,7 @@ class Receiver {
     const uint16_t arg = can_id;
     if (can_id >> 24 != 0x1E)
       return false;
+    out = {};
     if (type == 0x02 && len == 8) {  // STATION_INFO
       Station &s = slot(stations_, [&](const Station &e) { return e.key == arg; }, now);
       s.key = arg;
@@ -266,6 +294,7 @@ class Receiver {
       index_ = 0;
       // The rest is not decoded
       active_ = port_ == 2001 || port_ == 2002;
+      return first(now, out);
     } else if (type == 0x11 && active_) {  // MSG_DATA
       if (seq != seq_ || (arg & 0xFFF) != index_ + 1) {
         active_ = false;
@@ -283,11 +312,7 @@ class Receiver {
 
   // Stations heard in the last 10 s, e.g. "4 car, 1 tram"
   std::string in_range(uint32_t now) const {
-    static const struct {
-      uint8_t type;
-      const char *name;
-    } NAMES[] = {{5, "car"},  {6, "bus"},     {7, "van"},     {8, "truck"},  {10, "special"}, {11, "tram"},
-                 {15, "RSU"}, {4, "motorcycle"}, {2, "cyclist"}, {1, "pedestrian"}};
+    static const uint8_t TYPES[] = {5, 6, 7, 8, 10, 11, 15, 4, 2, 1};
     std::string out;
     int rest = 0;
     auto append = [&](int n, const char *name) {
@@ -296,11 +321,11 @@ class Receiver {
     };
     for (const Station &s : stations_)
       rest += heard(s, now);
-    for (const auto &name : NAMES) {
+    for (uint8_t type : TYPES) {
       int n = 0;
       for (const Station &s : stations_)
-        n += heard(s, now) && s.type == name.type;
-      append(n, name.name);
+        n += heard(s, now) && s.type == type;
+      append(n, type_name(type));
       rest -= n;
     }
     append(rest, "other");
@@ -309,6 +334,7 @@ class Receiver {
 
  protected:
   static constexpr uint32_t FORGET_MS = 10 * 60 * 1000;  // then the same event is told again
+  static constexpr uint32_t LOG_FORGET_MS = 60 * 60 * 1000;
 
   struct Station {
     uint16_t key{0};
@@ -337,11 +363,31 @@ class Receiver {
   }
 
   // Once per event while it is being received, again when it changes
-  bool is_new(uint64_t id, uint8_t what, uint32_t now) {
-    Told &t = slot(told_, [&](const Told &e) { return e.id == id; }, now);
-    const bool is_new = t.seen == 0 || t.what != what || now - t.seen > FORGET_MS;
+  template<size_t N>
+  static bool is_new(Told (&list)[N], uint64_t id, uint8_t what, uint32_t now, uint32_t forget = FORGET_MS) {
+    Told &t = slot(list, [&](const Told &e) { return e.id == id; }, now);
+    const bool is_new = t.seen == 0 || t.what != what || now - t.seen > forget;
     t = {id, what, now};
     return is_new;
+  }
+  bool is_new(uint64_t id, uint8_t what, uint32_t now) { return is_new(told_, id, what, now); }
+
+  // The first message of a type from a station in an hour, e.g. "SPATEM from RSU 1A2B". Not the CAMs of
+  // cars, there are many of them and the SIM has little data
+  bool first(uint32_t now, Event &out) {
+    uint8_t type = 0;
+    for (const Station &s : stations_) {
+      if (s.seen != 0 && s.key == key_)
+        type = s.type;
+    }
+    if ((port_ == 2001 && type == 5) || !is_new(logged_, uint32_t(key_) << 16 | port_, 0, now, LOG_FORGET_MS))
+      return false;
+    const char *port = port_name(port_), *name = type_name(type);
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%s%s from %s %04X", port != nullptr ? port : "port ",
+             port != nullptr ? "" : std::to_string(port_).c_str(), name != nullptr ? name : "station", key_);
+    out = {buf, false, true};
+    return true;
   }
 
   bool denm(size_t size, const Point &own, uint32_t now, Event &out) {
@@ -359,19 +405,26 @@ class Receiver {
 
   bool cam(size_t size, const Point &own, uint32_t now, Event &out) {
     Cam m;
-    if (!parse_cam(buf_, size, m) || m.role < 5 || m.role > 7 || !(m.light_bar || m.siren))
-      return false;
-    if (!is_new(key_, 1, now))
+    if (!parse_cam(buf_, size, m) || m.role < 5 || m.role > 7)
       return false;
     static const char *const ROLES[] = {"rescue vehicle", "emergency vehicle", "safety car"};
-    out.text = std::string(ROLES[m.role - 5]) + (m.siren ? " with siren" : " with lights") +
-               direction(own, m.position);
-    out.urgent = true;
+    if (m.light_bar || m.siren) {
+      if (!is_new(key_, 1, now))
+        return false;
+      out = {std::string(ROLES[m.role - 5]) + (m.siren ? " with siren" : " with lights") + direction(own, m.position),
+             true};
+      return true;
+    }
+    // Fire brigade and ambulances also without the light bar, once (a safety car only with it)
+    if (m.role == 7 || !is_new(uint64_t(2) << 48 | key_, 0, now))
+      return false;
+    out = {std::string(ROLES[m.role - 5]) + direction(own, m.position), false};
     return true;
   }
 
   Station stations_[48]{};
   Told told_[32]{};
+  Told logged_[64]{};
   uint8_t buf_[512];  // enough for a CAM with 40 path points
   bool active_{false};
   uint8_t seq_{0};

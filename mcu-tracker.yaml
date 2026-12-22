@@ -382,8 +382,14 @@ canbus:
           - lambda: |-
               its_g5_rx::Event event;
               its_g5_rx::Point own{id(latitude).get_raw_state(), id(longitude).get_raw_state()};
-              if (its_g5_rx::receiver.add(can_id, x.data(), x.size(), own, millis(), event))
+              if (!its_g5_rx::receiver.add(can_id, x.data(), x.size(), own, millis(), event))
+                return;
+              if (event.log) {  // first message of a type from a station: only to the V2X Event history
+                ESP_LOGI("v2x", "%s", event.text.c_str());
+                id(v2x_last).publish_state(event.text);
+              } else {
                 id(v2x_event).execute(event.text, event.urgent);
+              }
 
 i2c:
   - id: system_i2c
@@ -884,7 +890,8 @@ text_sensor:
     name: Modem Network
     entity_category: diagnostic
     update_interval: never
-  # Last V2X event (its_g5_rx), its history in HA is the log of what mcu-tracker-v2x received
+  # Last V2X event (its_g5_rx) or the first message of a type from a station ("SPATEM from RSU 1A2B"),
+  # its history in HA is the log of what mcu-tracker-v2x received
   - platform: template
     id: v2x_last
     name: V2X Event

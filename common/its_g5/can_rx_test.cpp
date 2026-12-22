@@ -76,8 +76,10 @@ using namespace its_g5_rx;
 static const Point OWN{50.0850, 14.4180};  // the event is 274 m north, 232 m east of it
 static Receiver rx;
 static Event event;
+static std::vector<std::string> logs;
 
-// A message as the C5 sends it: header info -> can_tx.h -> frames -> receiver. Returns the number of events
+// A message as the C5 sends it: header info -> can_tx.h -> frames -> receiver. Returns the number of events,
+// the log ones go to logs
 static int pass(const uint8_t *data, size_t size, uint16_t port, uint8_t type, uint64_t addr, uint32_t now, int drop = -1) {
   its_g5_decode::Info i;
   i.port = port;
@@ -89,8 +91,13 @@ static int pass(const uint8_t *data, size_t size, uint16_t port, uint8_t type, u
   frame.insert(frame.end(), 70, 0x55);  // the signature behind the message
   int events = 0, n = 0;
   its_g5_can::forward(frame, i, -70, now, [&](uint32_t id, const uint8_t *d, size_t len) {
-    if (n++ != drop)
-      events += rx.add(id, d, len, OWN, now, event);
+    if (n++ != drop && rx.add(id, d, len, OWN, now, event)) {
+      if (event.log) {
+        logs.push_back(event.text);
+      } else {
+        events++;
+      }
+    }
     return true;
   });
   return events;
@@ -114,17 +121,24 @@ int main() {
   assert(PASS(DENM1, 2002, 15, 1, t, 4) == 0);                   // a frame lost
   assert(PASS(DENM1, 2002, 15, 1, t += 6000) == 1);
 
-  assert(PASS(CAM2_OFF, 2001, 10, 3, t += 2000) == 0);           // no light, only in range
+  assert(PASS(CAM2_OFF, 2001, 10, 3, t += 2000) == 1);           // no light: once, not urgent
+  assert(event.text == "emergency vehicle, 360 m NE" && !event.urgent);
+  assert(PASS(CAM2_OFF, 2001, 10, 3, t += 2000) == 0);
   assert(PASS(CAM2_HF, 2001, 10, 3, t += 2000) == 0);
   assert(PASS(CAM2_EMERGENCY_PATH, 2001, 10, 3, t += 2000) == 1);
   assert(event.text == "emergency vehicle with siren, 360 m NE" && event.urgent);
   assert(PASS(CAM2_HF, 2001, 10, 3, t += 2000) == 0);
   assert(PASS(CAM2_EMERGENCY, 2001, 10, 3, t += 2000) == 0);
+  assert(PASS(CAM2_OFF, 2001, 10, 3, t += 2000) == 0);           // lights off again
   assert(PASS(CAM1_RESCUE_LIGHT, 2001, 10, 4, t) == 1 && event.text == "rescue vehicle with lights, 360 m NE");
   assert(PASS(CAM1_ROADWORK, 2001, 10, 5, t) == 0);
   assert(PASS(CAM1_HF, 2001, 5, 6, t) == 0);
-  assert(PASS(CAM1_HF, 2004, 15, 7, t) == 0);                    // SPATEM is not looked at
+  assert(PASS(CAM1_HF, 2004, 15, 7, t) == 0);                    // SPATEM is not decoded, only logged
   assert(PASS(CAM1_HF, 2001, 42, 8, t) == 0);
+  assert(PASS(CAM1_HF, 2004, 15, 7, t) == 0);                    // logged once
+  assert(logs.size() == 7 && logs[0].rfind("DENM from RSU ", 0) == 0 && logs[1] == "DENM from RSU 0002" && logs[2] == "CAM from special 0003");
+  assert(logs[5] == "SPATEM from RSU 0007" && logs[6] == "CAM from station 0008");
+  assert(std::count_if(logs.begin(), logs.end(), [](auto &l) { return l.rfind("CAM from car", 0) == 0; }) == 0);
   assert(rx.in_range(t) == "1 car, 3 special, 1 RSU, 1 other");
   assert(rx.in_range(t + 10000) == "nothing");
   for (int i = 0; i < 200; i++)                                  // more stations than slots
