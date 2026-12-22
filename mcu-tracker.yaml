@@ -134,7 +134,7 @@ external_components:
     components: [axp192]
     refresh: 1h
   - source: github://randybb/esphome-components
-    components: [meshtastic_serial, cell_broadcast, ppp_data]
+    components: [meshtastic_serial, cell_broadcast, ppp_data, sms]
     refresh: 1h
 
 logger:
@@ -760,6 +760,16 @@ cell_broadcast:
         channel: !lambda return message.id;
         text: !lambda return message.text;
 
+# SMS from the modem's +CMT URCs, parts joined; to HA (automation "Tracker SMS / cell broadcast")
+sms:
+  id: inbox
+  on_sms:
+    - mqtt.publish:
+        topic: mcu-${device}/sms
+        retain: true
+        payload: !lambda |-
+          return sms.sender + " (" + sms.time + "): " + sms.text;
+
 select:
   # The node's LoRa preset (MediumFast in Prague); a change reboots the node. Also "tracker preset <name>"
   - platform: template
@@ -874,11 +884,14 @@ text_sensor:
       internal: true
       on_value:
         - lambda: |-
-            // +CMT: / +CBM: header, line feed, PDU in hex; raw to HA, +CBM decoded here too
-            if (x.rfind("+CBM:", 0) == 0)
-              id(eu_alert).add(x);
+            // +CMT: / +CBM: header, line feed, PDU in hex; decoded by sms / eu_alert, raw to MQTT for a check
             if (x.rfind("+CMT:", 0) == 0 || x.rfind("+CBM:", 0) == 0) {
-              id(mqtt_client).publish(x[3] == 'T' ? "mcu-${device}/sms" : "mcu-${device}/cell_broadcast", x, 1, true);
+              const bool is_sms = x[3] == 'T';
+              if (is_sms)
+                id(inbox).add(x);
+              else
+                id(eu_alert).add(x);
+              id(mqtt_client).publish(is_sms ? "mcu-${device}/sms/raw" : "mcu-${device}/cell_broadcast/raw", x, 1, true);
               return;
             }
             // +CPSI: <system mode>,<operation mode>[,<MCC>-<MNC>,...]
@@ -1166,6 +1179,7 @@ script:
           m.id = channel;
           std::string header = str_sprintf(m.is_test() ? "TEST ALERT %d" : "EU-ALERT %d", channel);
           ESP_LOGW("eu_alert", "%s: %s", header.c_str(), text.c_str());
+          id(mqtt_client).publish("mcu-${device}/cell_broadcast", header + ": " + text, 1, true);
           id(play_alert).execute();
           id(show_message).execute(header, text);
           // A mesh text holds about 230 B; the header goes into the first part
