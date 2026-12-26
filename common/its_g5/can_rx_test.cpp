@@ -141,6 +141,13 @@ int main() {
   assert(std::count_if(logs.begin(), logs.end(), [](auto &l) { return l.rfind("CAM from car", 0) == 0; }) == 0);
   assert(rx.in_range(t) == "1 car, 3 special, 1 RSU, 1 other");
   assert(rx.in_range(t + 10000) == "nothing");
+  assert(!rx.summary(t, 10000).empty() && rx.summary(t, 10000).empty());  // counted from the last one
+  t += 20 * 60000;
+  for (int i = 0; i < 3; i++)                                    // the repeated ones too
+    PASS(CAM1_HF, 2001, 5, 6, t += 2000);
+  PASS(CAM1_HF, 2004, 15, 7, t);
+  PASS(CAM1_HF, 2018, 5, 6, t);
+  assert(rx.summary(t + 60000, 300000) == "CAM 3, SPATEM 1, other 1 from 1 car, 1 RSU");
   for (int i = 0; i < 200; i++)                                  // more stations than slots
     PASS(CAM1_HF, 2001, 5, 1000 + i, t += 10);
   assert(rx.in_range(t) == "48 car");

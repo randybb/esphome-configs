@@ -29,6 +29,8 @@ substitutions:
   # O2 Telemetria bills per day, the cheapest tier is up to 0.1 MB: values go out on a real change,
   # otherwise once per report_interval
   report_interval: 1h
+  # V2X Summary, only while something is heard: ~200 B with the overhead, ~2.5 kB per hour of driving
+  v2x_summary_min: "5"
   mesh_channel: "1"  # private "randy"; 0 is the public LongFast
   # Parked: GNSS goes off after gnss_parked_min minutes under parked_speed km/h, then wakes every
   # gnss_probe_min minutes for gnss_probe_window_min to check whether the car moved
@@ -897,6 +899,12 @@ text_sensor:
     name: V2X Event
     icon: mdi:car-connected
     update_interval: never
+  # Every message counted by type (V2X Event has only the first ones), "nothing" once when it goes quiet
+  - platform: template
+    id: v2x_summary
+    name: V2X Summary
+    icon: mdi:counter
+    update_interval: never
   # The operator comes from the +CPSI URC, the position from +CGNSSINFO; the component has sensors for neither
   - platform: modem
     network_type:
@@ -1349,6 +1357,15 @@ interval:
           can_id: 0x1E000000
           use_extended_id: true
           data: []
+  - interval: ${v2x_summary_min}min
+    then:
+      - lambda: |-
+          const std::string text = its_g5_rx::receiver.summary(millis(), ${v2x_summary_min} * 60000);
+          if (!text.empty()) {
+            id(v2x_summary).publish_state(text);
+          } else if (id(v2x_summary).state != "nothing") {
+            id(v2x_summary).publish_state("nothing");
+          }
   # Position into the mesh; without a fix there is nothing to send
   - interval: 5min
     then:

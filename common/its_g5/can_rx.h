@@ -294,6 +294,7 @@ class Receiver {
       index_ = 0;
       // The rest is not decoded
       active_ = port_ == 2001 || port_ == 2002;
+      counts_[port_name(port_) != nullptr ? port_ - 2001 : OTHER]++;
       return first(now, out);
     } else if (type == 0x11 && active_) {  // MSG_DATA
       if (seq != seq_ || (arg & 0xFFF) != index_ + 1) {
@@ -310,8 +311,21 @@ class Receiver {
     return false;
   }
 
+  // What came since the last call, every message counted, and the stations heard in the last within ms, e.g.
+  // "CAM 214, SPATEM 60 from 4 car, 1 RSU"; empty when nothing came
+  std::string summary(uint32_t now, uint32_t within) {
+    std::string out;
+    for (unsigned i = 0; i <= OTHER; i++) {
+      if (counts_[i] != 0)
+        out += (out.empty() ? "" : ", ") + std::string(i == OTHER ? "other" : port_name(2001 + i)) + " " +
+               std::to_string(counts_[i]);
+      counts_[i] = 0;
+    }
+    return out.empty() ? out : out + " from " + in_range(now, within);
+  }
+
   // Stations heard in the last 10 s, e.g. "4 car, 1 tram"
-  std::string in_range(uint32_t now) const {
+  std::string in_range(uint32_t now, uint32_t within = 10000) const {
     static const uint8_t TYPES[] = {5, 6, 7, 8, 10, 11, 15, 4, 2, 1};
     std::string out;
     int rest = 0;
@@ -320,11 +334,11 @@ class Receiver {
         out += (out.empty() ? "" : ", ") + std::to_string(n) + " " + name;
     };
     for (const Station &s : stations_)
-      rest += heard(s, now);
+      rest += heard(s, now, within);
     for (uint8_t type : TYPES) {
       int n = 0;
       for (const Station &s : stations_)
-        n += heard(s, now) && s.type == type;
+        n += heard(s, now, within) && s.type == type;
       append(n, type_name(type));
       rest -= n;
     }
@@ -335,6 +349,7 @@ class Receiver {
  protected:
   static constexpr uint32_t FORGET_MS = 10 * 60 * 1000;  // then the same event is told again
   static constexpr uint32_t LOG_FORGET_MS = 60 * 60 * 1000;
+  static constexpr unsigned OTHER = 9;  // in counts_, after the ports with a name
 
   struct Station {
     uint16_t key{0};
@@ -347,7 +362,7 @@ class Receiver {
     uint32_t seen{0};
   };
 
-  static bool heard(const Station &s, uint32_t now) { return s.seen != 0 && now - s.seen < 10000; }
+  static bool heard(const Station &s, uint32_t now, uint32_t within) { return s.seen != 0 && now - s.seen < within; }
 
   // The matching entry, or the oldest one to overwrite
   template<typename T, size_t N, typename F> static T &slot(T (&list)[N], F match, uint32_t now) {
@@ -423,6 +438,7 @@ class Receiver {
   }
 
   Station stations_[48]{};
+  uint32_t counts_[OTHER + 1]{};  // messages per port since the last summary()
   Told told_[32]{};
   Told logged_[64]{};
   uint8_t buf_[512];  // enough for a CAM with 40 path points
