@@ -31,7 +31,8 @@ external_components:
   - source: github://pr#24347
     components: [esp32_can]
     refresh: 1h
-  - source: github://hn/esphome-its-g5
+  # hn/esphome-its-g5 waits for a network before it starts receiving, here there is none
+  - source: github://randybb/esphome-components
     components: [its_g5_receiver]
     refresh: 1d
 

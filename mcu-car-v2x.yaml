@@ -1,0 +1,112 @@
+---
+# Hardware: car test module "V2X" (veroboard 40x60, home-gitops docs/canopen-nodes.adoc, "Testovacia zostava rpi-dev v aute"):
+# new Seeed Studio XIAO ESP32-C5 (its own radio in 802.11p for ITS-G5) + VP1050 (TJA1050 clone, 5 V) CAN module, its 120 R
+# removed; AJ26 5 V, 2x XT30(2+2), the last module of the chain (plug-in XT30 with 120 R after it). Copy of mcu-tracker-v2x.
+# USB serial (MAC) 14:C1:9F:66:AD:50: /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_14:C1:9F:66:AD:50-if00
+# No Wi-Fi: frames go on CAN as in home-gitops docs/canopen-nodes.adoc, section "ITS-G5 prijímač".
+# CANopen node 0x22 for OTA over CAN (can2mqtt's program download on rpi-dev); the first flash by USB.
+# Pinout:
+#   GPIO9   D9   -> can_bus (canbus esp32_can tx_pin) -> VP1050 CTX (3.3 V is enough for its input)
+#   GPIO10  D10  <- can_bus (canbus esp32_can rx_pin) <- VP1050 CRX through a 5k1 / 9k1 divider (CRX is 5 V, the C5 is not 5 V tolerant)
+#   5V, GND      -> VP1050 (from the AJ26)
+substitutions:
+  device: car-v2x
+  name: Car V2X
+  area: DEV
+  comment: ITS-G5 receiver on the car's CANopen bus
+
+esphome:
+  name: mcu-${device}
+  friendly_name: ${name}
+  area: ${area}
+  comment: ${comment}
+  includes:
+    - common/its_g5/decode.h  # its_g5_decode:: header decoding
+    - common/its_g5/can_tx.h  # its_g5_can:: frames for the bus
+
+esp32:
+  board: seeed_xiao_esp32c5
+  framework:
+    type: esp-idf
+
+external_components:
+  # esp32_can on the TWAI node driver, the legacy one does not link on the C5 (esphome#24347)
+  - source: github://pr#24347
+    components: [esp32_can]
+    refresh: 1h
+  # hn/esphome-its-g5 waits for a network before it starts receiving, here there is none
+  - source: github://randybb/esphome-components
+    components: [its_g5_receiver]
+    refresh: 1d
+  # OTA over CAN (canopen_entities' ota platform); the canopen hub comes with ESPHome dev, as on mcu-can-node-1
+  - source: github://mrk-its/esphome-canopen@canopen_entities
+    components: [canopen_entities]
+    refresh: 1d
+
+logger:
+
+# its_g5_receiver depends on network (Wi-Fi driver init); no Wi-Fi or IP is used here
+network:
+
+canbus:
+  - platform: esp32_can
+    id: can_bus
+    tx_pin: GPIO9
+    rx_pin: GPIO10
+    can_id: 0x1E000000
+    use_extended_id: true
+    bit_rate: 500KBPS
+    # A MAPEM is ~100-200 frames: queue them, and wait a little for room instead of dropping
+    tx_queue_len: 64
+    tx_enqueue_timeout: 2ms
+    # an SDO block (16 frames back to back, OTA) overflows the IDF default of 5
+    rx_queue_len: 32
+
+canopen:
+  - id: can_gate
+    canbus_id: can_bus
+    node_id: 0x22
+    device_name: car-v2x
+    heartbeat_interval: 5s
+
+canopen_entities:
+  canopen_id: can_gate
+  entities:
+    - id: packets_received
+      index: 1
+      tpdo: 0
+      size: 4
+    - id: packets_dropped
+      index: 2
+      tpdo: 0
+      size: 4
+
+ota:
+  - platform: canopen_entities
+    canopen_id: can_gate
+
+# confirms the new image after a good boot, else the bootloader rolls back
+safe_mode:
+
+its_g5_receiver:
+  id: g5
+  channel: 5900  # G5CC
+  broadcast_only: true
+  on_packet:
+    - lambda: |-
+        if (!its_g5_decode::handle(x))
+          return;
+        const auto &i = its_g5_decode::stats.last;
+        its_g5_can::forward(x, i, rssi, millis(), [](uint32_t can_id, const uint8_t *d, size_t n) {
+          return id(can_bus).send_data(can_id, true, false, d, n) == canbus::ERROR_OK;
+        });
+
+sensor:
+  - platform: its_g5_receiver
+    its_g5_receiver_id: g5
+    packets_received:
+      id: packets_received
+      name: Packets Received
+    packets_dropped:
+      id: packets_dropped
+      name: Packets Dropped
