@@ -274,10 +274,21 @@ inline const char *port_name(uint16_t port) {
 
 class Receiver {
  public:
+  bool detailed{false};  // no data to save: the log has a station's type again after 10 min, and cars too
+
+  // With detailed: the message that add() has just completed (UPER, the signature behind it), of a station and
+  // type once per RAW_MS; nullptr when there is none. Valid until the next add()
+  const uint8_t *raw() const { return raw_ ? buf_ : nullptr; }
+  size_t raw_size() const { return size_; }
+  uint16_t raw_port() const { return port_; }
+  uint16_t raw_key() const { return key_; }
+  int8_t raw_rssi() const { return rssi_; }
+
   // One extended frame from the bus; own is our position. Returns true when there is something to tell
   bool add(uint32_t can_id, const uint8_t *d, size_t len, const Point &own, uint32_t now, Event &out) {
     const uint8_t type = can_id >> 16, seq = can_id >> 12 & 0x0F;
     const uint16_t arg = can_id;
+    raw_ = false;
     if (can_id >> 24 != 0x1E)
       return false;
     out = {};
@@ -291,9 +302,10 @@ class Receiver {
       size_ = d[4] | d[5] << 8;
       key_ = d[0] | d[1] << 8;
       seq_ = seq;
+      rssi_ = static_cast<int8_t>(d[7]);
       index_ = 0;
       // The rest is not decoded
-      active_ = port_ == 2001 || port_ == 2002;
+      active_ = port_ == 2001 || port_ == 2002 || detailed;
       counts_[port_name(port_) != nullptr ? port_ - 2001 : OTHER]++;
       return first(now, out);
     } else if (type == 0x11 && active_) {  // MSG_DATA
@@ -306,7 +318,8 @@ class Receiver {
       if (offset + len < wanted)
         return false;
       active_ = false;
-      return port_ == 2002 ? denm(wanted, own, now, out) : cam(wanted, own, now, out);
+      raw_ = detailed && size_ <= sizeof(buf_) && raw_due(now);
+      return port_ == 2002 ? denm(wanted, own, now, out) : port_ == 2001 && cam(wanted, own, now, out);
     }
     return false;
   }
@@ -349,6 +362,7 @@ class Receiver {
  protected:
   static constexpr uint32_t FORGET_MS = 10 * 60 * 1000;  // then the same event is told again
   static constexpr uint32_t LOG_FORGET_MS = 60 * 60 * 1000;
+  static constexpr uint32_t RAW_MS = 10 * 1000;
   static constexpr unsigned OTHER = 9;  // in counts_, after the ports with a name
 
   struct Station {
@@ -388,20 +402,30 @@ class Receiver {
   bool is_new(uint64_t id, uint8_t what, uint32_t now) { return is_new(told_, id, what, now); }
 
   // The first message of a type from a station in an hour, e.g. "SPATEM from RSU 1A2B". Not the CAMs of
-  // cars, there are many of them and the SIM has little data
+  // cars, there are many of them and the SIM has little data (unless detailed)
   bool first(uint32_t now, Event &out) {
     uint8_t type = 0;
     for (const Station &s : stations_) {
       if (s.seen != 0 && s.key == key_)
         type = s.type;
     }
-    if ((port_ == 2001 && type == 5) || !is_new(logged_, uint32_t(key_) << 16 | port_, 0, now, LOG_FORGET_MS))
+    if ((port_ == 2001 && type == 5 && !detailed) ||
+        !is_new(logged_, uint32_t(key_) << 16 | port_, 0, now, detailed ? FORGET_MS : LOG_FORGET_MS))
       return false;
     const char *port = port_name(port_), *name = type_name(type);
     char buf[48];
     snprintf(buf, sizeof(buf), "%s%s from %s %04X", port != nullptr ? port : "port ",
              port != nullptr ? "" : std::to_string(port_).c_str(), name != nullptr ? name : "station", key_);
     out = {buf, false, true};
+    return true;
+  }
+
+  bool raw_due(uint32_t now) {
+    const uint64_t id = uint32_t(key_) << 16 | port_;
+    Told &t = slot(raws_, [&](const Told &e) { return e.id == id; }, now);
+    if (t.seen != 0 && now - t.seen < RAW_MS)
+      return false;
+    t = {id, 0, now};
     return true;
   }
 
@@ -441,8 +465,10 @@ class Receiver {
   uint32_t counts_[OTHER + 1]{};  // messages per port since the last summary()
   Told told_[32]{};
   Told logged_[64]{};
-  uint8_t buf_[512];  // enough for a CAM with 40 path points
-  bool active_{false};
+  Told raws_[64]{};
+  uint8_t buf_[2304];  // the longest 802.11 packet
+  bool active_{false}, raw_{false};
+  int8_t rssi_{0};
   uint8_t seq_{0};
   uint16_t port_{0}, key_{0}, index_{0};
   size_t size_{0};

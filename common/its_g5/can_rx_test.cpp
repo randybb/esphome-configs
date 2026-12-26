@@ -77,6 +77,7 @@ static const Point OWN{50.0850, 14.4180};  // the event is 274 m north, 232 m ea
 static Receiver rx;
 static Event event;
 static std::vector<std::string> logs;
+static std::vector<std::vector<uint8_t>> raws;
 
 // A message as the C5 sends it: header info -> can_tx.h -> frames -> receiver. Returns the number of events,
 // the log ones go to logs
@@ -91,7 +92,12 @@ static int pass(const uint8_t *data, size_t size, uint16_t port, uint8_t type, u
   frame.insert(frame.end(), 70, 0x55);  // the signature behind the message
   int events = 0, n = 0;
   its_g5_can::forward(frame, i, -70, now, [&](uint32_t id, const uint8_t *d, size_t len) {
-    if (n++ != drop && rx.add(id, d, len, OWN, now, event)) {
+    if (n++ == drop)
+      return true;
+    const bool told = rx.add(id, d, len, OWN, now, event);
+    if (rx.raw() != nullptr)
+      raws.push_back({rx.raw(), rx.raw() + rx.raw_size()});
+    if (told) {
       if (event.log) {
         logs.push_back(event.text);
       } else {
@@ -151,6 +157,28 @@ int main() {
   for (int i = 0; i < 200; i++)                                  // more stations than slots
     PASS(CAM1_HF, 2001, 5, 1000 + i, t += 10);
   assert(rx.in_range(t) == "48 car");
+
+  t += 2 * 3600000;                                              // detailed: cars too, again after 10 min heard or not
+  assert(raws.empty());
+  logs.clear();
+  PASS(CAM1_HF, 2001, 5, 6, t);
+  assert(logs.empty());
+  rx.detailed = true;
+  PASS(CAM1_HF, 2001, 5, 6, t += 2000);
+  PASS(CAM1_HF, 2001, 5, 6, t += 2000);
+  assert(logs.size() == 1 && logs[0] == "CAM from car 0006");
+  // The raw one once in 10 s, whole with the signature
+  std::vector<uint8_t> sent(CAM1_HF, CAM1_HF + sizeof(CAM1_HF));
+  sent.insert(sent.end(), 70, 0x55);
+  assert(raws.size() == 1 && raws[0] == sent);
+  PASS(CAM1_HF, 2001, 5, 6, t += 10000);
+  PASS(CAM1_HF, 2004, 15, 7, t);                                 // not decoded here, raw all the same
+  assert(raws.size() == 3 && rx.raw_port() == 2004 && rx.raw_key() == 7 && rx.raw_rssi() == -70);
+  PASS(CAM1_HF, 2003, 15, 7, t, 4);                              // a frame lost
+  assert(raws.size() == 3);
+  logs.resize(1);
+  PASS(CAM1_HF, 2001, 5, 6, t += 11 * 60000);
+  assert(logs.size() == 2);
 
   assert(direction({NAN, NAN}, OWN).empty());
   assert(direction({48, 17}, {48, 17.1}) == ", 7.4 km E" && direction({48, 17}, {47.999, 16.9999}) == ", 110 m S");

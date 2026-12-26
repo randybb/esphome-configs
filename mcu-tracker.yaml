@@ -27,10 +27,10 @@ substitutions:
   # 10000 mAh LiPo (9858102), charged to 4.2 V at 1000 mA (on_boot overrides the axp192 component's 4.1 V / 200 mA)
   battery_capacity_mah: "10000"
   # O2 Telemetria bills per day, the cheapest tier is up to 0.1 MB: values go out on a real change,
-  # otherwise once per report_interval
+  # otherwise once per report_interval. On Wi-Fi (id detailed) nothing is saved: everything as it is measured
   report_interval: 1h
   # V2X Summary, only while something is heard: ~200 B with the overhead, ~2.5 kB per hour of driving
-  v2x_summary_min: "5"
+  v2x_summary_min: "5"  # 30 s on Wi-Fi
   mesh_channel: "1"  # private "randy"; 0 is the public LongFast
   # Parked: GNSS goes off after gnss_parked_min minutes under parked_speed km/h, then wakes every
   # gnss_probe_min minutes for gnss_probe_window_min to check whether the car moved
@@ -79,6 +79,12 @@ esphome:
           timeout: 30s
       - logger.log: modem on
       - switch.turn_on: lte_switch
+      # The switch restores its state before the Wi-Fi component is set up, which ignores its wifi.enable
+      - if:
+          condition:
+            switch.is_on: wifi_switch
+          then:
+            - wifi.enable:
 
 esp32:
   variant: esp32
@@ -105,6 +111,7 @@ wifi:
   on_connect:
     - script.execute: network_changed
   on_disconnect:
+    - script.execute: detailed_off  # at once: MQTT may be back over LTE before network_changed runs
     - script.execute: network_changed
   reboot_timeout: 0s  # left on out of range, it must not reboot the tracker
 
@@ -388,7 +395,26 @@ canbus:
           - lambda: |-
               its_g5_rx::Event event;
               its_g5_rx::Point own{id(latitude).get_raw_state(), id(longitude).get_raw_state()};
-              if (!its_g5_rx::receiver.add(can_id, x.data(), x.size(), own, millis(), event))
+              auto &rx = its_g5_rx::receiver;
+              const bool told = rx.add(can_id, x.data(), x.size(), own, millis(), event);
+              if (rx.raw() != nullptr) {  // on Wi-Fi only: the message as heard, for later decoding
+                const char *type = its_g5_rx::port_name(rx.raw_port());
+                std::string hex(rx.raw_size() * 2 + 1, 0);
+                format_hex_to(hex.data(), hex.size(), rx.raw(), rx.raw_size());
+                hex.pop_back();
+                id(mqtt_client).publish_json("mcu-${device}/v2x_raw", [&](JsonObject root) {
+                  root["type"] = type != nullptr ? type : "other";
+                  root["station"] = str_sprintf("%04X", rx.raw_key());
+                  root["port"] = rx.raw_port();
+                  root["rssi"] = rx.raw_rssi();
+                  if (!std::isnan(own.lat) && !std::isnan(own.lon)) {
+                    root["own_latitude"] = own.lat;
+                    root["own_longitude"] = own.lon;
+                  }
+                  root["hex"] = hex;
+                });
+              }
+              if (!told)
                 return;
               if (event.log) {  // first message of a type from a station: only to the V2X Event history
                 ESP_LOGI("v2x", "%s", event.text.c_str());
@@ -419,7 +445,7 @@ modem:
   # pin_code: ""
   init_at:
     - AT+CPSI=60        # URC +CPSI every 60 s, for the operator
-    - AT+CGNSSINFO=30   # URC +CGNSSINFO every 30 s while GNSS runs; dev has no GNSS sensors
+    - AT+CGNSSINFO=10   # URC +CGNSSINFO every 10 s while GNSS runs (over LTE one in 30 s is used); dev has no GNSS sensors
     # GPS + GLONASS + Galileo (mask: 1 GLONASS, 2 BeiDou, 4 Galileo, 8 QZSS; GPS always on; was 15),
     # DPO (power saving) kept. LE11B04SIM7600M21-A doesn't count Galileo in +CGNSSINFO
     - AT+CGNSSMODE=5,1
@@ -449,9 +475,11 @@ mqtt:
   discovery: true
   # MAC in the unique_id: the default ESP<type><object_id> clashes with other devices' common entities
   discovery_unique_id_generator: mac
-  # Every message costs data: logs stay on USB, and one ping per 10 min keeps the session.
+  # Every message costs data: logs go out only on Wi-Fi (network_changed), and one ping per 10 min keeps the session.
   # Lower keepalive if O2's CGNAT drops idle TCP sooner (reconnects resend all discovery)
-  log_topic: null
+  log_topic:
+    topic: mcu-${device}/debug
+    level: NONE
   keepalive: 600s
   on_connect:
     # ESPHome has no device_tracker, so the discovery for one is sent here; the identifiers put it on
@@ -468,6 +496,7 @@ mqtt:
           root["json_attributes_topic"] = "mcu-${device}/location";
           root["availability_topic"] = "mcu-${device}/status";
           root["device"].to<JsonObject>()["identifiers"].to<JsonArray>().add(get_mac_address());
+    - script.execute: details_discovery
   # {"file": "<name in HA's config/www>", "md5": "<32 hex digits>"}, not retained. MQTT is not encrypted,
   # so the host is fixed here: the message can't point the tracker to another server
   on_json_message:
@@ -625,6 +654,7 @@ sensor:
       - or:
           - heartbeat: ${report_interval}
           - delta: 10
+          - lambda: 'if (id(detailed)) return x; return {};'
   - platform: axp192
     id: pmu_sensors
     axp192_id: pmu_axp
@@ -684,11 +714,14 @@ sensor:
         - or:
             - heartbeat: ${report_interval}
             - delta: 6
+            - lambda: 'if (id(detailed)) return x; return {};'
     ber:
       name: Modem BER
       entity_category: diagnostic
       filters:
-        - heartbeat: ${report_interval}
+        - or:
+            - heartbeat: ${report_interval}
+            - lambda: 'if (id(detailed)) return x; return {};'
   # IP bytes in + out over PPP since boot, to check O2's bill: it bills per day
   # by tier, so HA's statistics (total_increasing, resets on boot) give the MB per day
   - platform: ppp_data
@@ -699,6 +732,7 @@ sensor:
         - or:
             - heartbeat: ${report_interval}
             - delta: 1000
+            - lambda: 'if (id(detailed)) return x; return {};'
   # Filled from the +CGNSSINFO URC. lat/lon deltas are ~50 m at 48° N
   - platform: template
     id: latitude
@@ -711,6 +745,7 @@ sensor:
       - or:
           - heartbeat: ${report_interval}
           - delta: 0.0005
+          - lambda: 'if (id(detailed)) return x; return {};'
   - platform: template
     id: longitude
     name: Longitude
@@ -722,6 +757,7 @@ sensor:
       - or:
           - heartbeat: ${report_interval}
           - delta: 0.0007
+          - lambda: 'if (id(detailed)) return x; return {};'
   - platform: template
     id: altitude
     name: Altitude
@@ -833,6 +869,14 @@ switch:
       - modem.send_at: AT+CGPS=1
     turn_off_action:
       - modem.send_at: AT+CGPS=0
+  # No sleep when it doesn't move, for walks; kept over a reboot. Wakes a sleeping GNSS within a minute
+  - platform: template
+    id: gnss_always_on
+    name: GNSS Always On
+    icon: mdi:crosshairs-gps
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
   # Off mutes everything, alerts too; kept over a reboot
   - platform: template
     id: buzzer_switch
@@ -876,11 +920,12 @@ switch:
     name: Wi-Fi
     entity_category: config
     optimistic: true
-    restore_mode: ALWAYS_OFF
+    restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
       - wifi.enable:
     turn_off_action:
       - wifi.disable:
+      - script.execute: detailed_off
       - script.execute: network_changed
 
 text_sensor:
@@ -948,6 +993,11 @@ text_sensor:
             // Without a fix all fields are empty
             if (x.rfind("+CGNSSINFO:", 0) != 0)
               return;
+            // They come every 10 s; over LTE every third, or driving would send three times as many positions
+            static uint32_t last = 0;
+            if (!id(detailed) && last != 0 && millis() - last < 28000)
+              return;
+            last = millis();
             std::vector<std::string> f;
             for (size_t i = x.find(':') + 1, j; ; i = j + 1) {
               j = x.find(',', i);
@@ -1016,6 +1066,55 @@ script:
       - lambda: |-
           id(sent_ids)[id(sent_index)++ % 8] = id(mesh).send_text(text, meshtastic_serial::BROADCAST, ${mesh_channel});
       - delay: 2500ms
+  # Off Wi-Fi: back to the little that LTE can carry
+  - id: detailed_off
+    then:
+      - lambda: |-
+          id(detailed) = false;
+          its_g5_rx::receiver.detailed = false;
+          id(mqtt_client).set_log_level(ESPHOME_LOG_LEVEL_NONE);
+  # The sensors in mcu-${device}/details, sent only on Wi-Fi (interval below): own discovery, so that the
+  # reconnects over LTE don't carry it, and unavailable in HA 5 min after the last one
+  - id: details_discovery
+    then:
+      - lambda: |-
+          if (!id(detailed))
+            return;
+          struct Detail { const char *key, *name, *unit, *device_class; };
+          static const Detail DETAILS[] = {
+              {"charge", "Battery Charge", "%", "battery"},
+              {"battery_voltage", "Battery Voltage", "V", "voltage"},
+              {"charge_current", "Battery Charge Current", "A", "current"},
+              {"discharge_current", "Battery Discharge Current", "A", "current"},
+              {"vbus_voltage", "VBUS Voltage", "V", "voltage"},
+          };
+          for (const Detail &d : DETAILS) {
+            const std::string key = d.key;
+            id(mqtt_client).publish_json("homeassistant/sensor/mcu-${device}/" + key + "/config", [&](JsonObject root) {
+              root["name"] = d.name;
+              root["unique_id"] = "mcu-${device}-" + key;
+              root["state_topic"] = "mcu-${device}/details";
+              root["value_template"] = "{{ value_json." + key + " }}";
+              root["unit_of_measurement"] = d.unit;
+              root["device_class"] = d.device_class;
+              root["state_class"] = "measurement";
+              root["entity_category"] = "diagnostic";
+              root["expire_after"] = 300;
+              root["availability_topic"] = "mcu-${device}/status";
+              root["device"].to<JsonObject>()["identifiers"].to<JsonArray>().add(get_mac_address());
+            }, 0, true);
+          }
+          // State "CAM 20AF", the message itself in the attributes: HA keeps both in its history
+          id(mqtt_client).publish_json("homeassistant/sensor/mcu-${device}/v2x_raw/config", [&](JsonObject root) {
+            root["name"] = "V2X Raw";
+            root["unique_id"] = "mcu-${device}-v2x_raw";
+            root["icon"] = "mdi:car-connected";
+            root["state_topic"] = "mcu-${device}/v2x_raw";
+            root["value_template"] = "{{ value_json.type }} {{ value_json.station }}";
+            root["json_attributes_topic"] = "mcu-${device}/v2x_raw";
+            root["entity_category"] = "diagnostic";
+            root["device"].to<JsonObject>()["identifiers"].to<JsonArray>().add(get_mac_address());
+          }, 0, true);
   # Wi-Fi connected or lost for 10 s: tells it and moves MQTT to the network that is the default route now
   - id: network_changed
     mode: restart
@@ -1029,6 +1128,11 @@ script:
               const int now = wifi::global_wifi_component->is_connected() ? 1 : lte ? 0 : 2;
               const bool changed = now != id(net_in_use);
               id(net_in_use) = now;
+              if (now == 1) {
+                id(detailed) = true;
+                its_g5_rx::receiver.detailed = true;
+                id(mqtt_client).set_log_level(ESPHOME_LOG_LEVEL_DEBUG);
+              }
               return changed;
           then:
             - lambda: |-
@@ -1319,6 +1423,9 @@ globals:
   - id: net_in_use  # 0 LTE, 1 Wi-Fi, 2 none
     type: int
     initial_value: "0"
+  - id: detailed  # MQTT goes over Wi-Fi: no data to save
+    type: bool
+    initial_value: "false"
   - id: mqtt_off  # by a mesh command
     type: bool
     initial_value: "false"
@@ -1361,10 +1468,29 @@ interval:
           can_id: 0x1E000000
           use_extended_id: true
           data: []
-  - interval: ${v2x_summary_min}min
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: return id(detailed) && !std::isnan(id(battery_voltage).state);
+          then:
+            - mqtt.publish_json:
+                topic: mcu-${device}/details
+                payload: |-
+                  if (!std::isnan(id(battery_soc).state))
+                    root["charge"] = roundf(id(battery_soc).state);
+                  root["battery_voltage"] = roundf(id(battery_voltage).state * 1000) / 1000;
+                  root["charge_current"] = id(battery_charge_current).state;
+                  root["discharge_current"] = id(battery_discharge_current).state;
+                  root["vbus_voltage"] = roundf(id(vbus_voltage).state * 1000) / 1000;
+  - interval: 30s
     then:
       - lambda: |-
-          const std::string text = its_g5_rx::receiver.summary(millis(), ${v2x_summary_min} * 60000);
+          static uint32_t halves = 0;  // half minutes since the last summary
+          if (++halves < ${v2x_summary_min} * 2 && !id(detailed))
+            return;
+          const std::string text = its_g5_rx::receiver.summary(millis(), halves * 30000);
+          halves = 0;
           if (!text.empty()) {
             id(v2x_summary).publish_state(text);
           } else if (id(v2x_summary).state != "nothing") {
@@ -1396,12 +1522,17 @@ interval:
               float in = id(battery_charge_current).state, out = id(battery_discharge_current).state;  // NAN is 0 A
               return ((std::isnan(in) ? 0 : in) - (std::isnan(out) ? 0 : out)) * 1000;
             ch2_voltage: !lambda return id(vbus_voltage).state;
-  # Saves the GNSS current while parked; the speed comes from GNSS, the board has no accelerometer
+  # Saves the GNSS current while parked; the speed comes from GNSS, the board has no accelerometer.
+  # Not with GNSS Always On: carried on foot it would look parked
   - interval: 60s
     then:
       - lambda: |-
+          if (id(gnss_always_on).state && !id(parked)) {
+            id(still_minutes) = 0;
+            return;
+          }
           if (id(parked)) {
-            if (++id(parked_minutes) >= ${gnss_probe_min}) {
+            if (++id(parked_minutes) >= ${gnss_probe_min} || id(gnss_always_on).state) {
               // A look around: the logic below keeps GNSS on if the car moves within the window
               id(parked) = false;
               id(still_minutes) = ${gnss_parked_min} - ${gnss_probe_window_min};
