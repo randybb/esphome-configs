@@ -1,0 +1,159 @@
+---
+# Hardware: car test module "GNSS" (veroboard 40x60, home-gitops docs/canopen-nodes.adoc, "Testovacia zostava rpi-dev v aute"):
+# new Seeed XIAO STM32C5, CANopen node 0x21 (see common/xiao_stm32c5_canopen.yaml), AJ26 5 V, 2x XT30(2+2), no terminator.
+# USB serial (chip ID) 383833303136510500300025: /dev/serial/by-id/usb-Zephyr_Project_CDC_ACM_serial_backend_383833303136510500300025-if00
+# Copy of the tested bench node mcu-stm32-xiao-c5-2 (same node ID, other bus), without its Grove IMU and debug lines.
+# GNSS + magnetometer M10FLY (u-blox M10 + QMC5883L 0x0D) on a 6-wire 15 cm cable:
+#   D6/D7 (usart1, PA9 TX -> module RX, PA10 RX <- module TX), 115200 baud
+#   D4/D5 (i2c1, PB7 SDA, PB6 SCL) -> QMC5883L (i2c2 = on-board IMU)
+# Compass X axis points to the module's JST GH: the FRONT arrow on its cup. The cup is mounted turned by 180°, the arrow
+# to the REAR of the car: X, Y and the heading are turned back in the filters below.
+substitutions:
+  node_id: "0x21"
+
+esphome:
+  name: mcu-car-gnss
+  friendly_name: Car GNSS
+
+packages:
+  node: !include common/xiao_stm32c5_canopen.yaml
+
+external_components:
+  # TEMP: esphome#23301 (geolocation hub + ubx), backported for the zephyr fork in esphome-components;
+  # back to github://pr#23301 once the fork has dev's sensor_schema(kind=...)
+  - source: github://randybb/esphome-components
+    components: [geolocation, ubx]
+    refresh: 1h
+
+# The XIAO lies components up with its VBUS/GND/3V3 edge to the FRONT of the car (USB-C to the left): the chip's +Y is
+# forward (measured by tilting), +X right, +Z up. Mapped so that pitch is positive nose up and roll positive right side
+# down, as maptool shows them. This mirrors the axes (determinant -1): fine for pitch/roll, gyro rates would need care
+motion:
+  - id: !extend imu
+    axis_map:
+      x: -y
+      y: -x
+      z: z
+
+i2c:
+  - id: i2c_mag
+    dts_node_override: i2c1
+
+uart:
+  - id: uart_gnss
+    port: "&usart1"
+    baud_rate: 115200
+
+geolocation:
+  - platform: ubx
+    id: gnss_receiver
+    uart_id: uart_gnss
+    update_interval: 1s
+
+sensor:
+  - platform: qmc5883l
+    i2c_id: i2c_mag
+    address: 0x0D
+    update_interval: 5s
+    field_strength_x:
+      id: mag_x
+      name: Field Strength X
+      filters:
+        - multiply: -1
+    field_strength_y:
+      id: mag_y
+      name: Field Strength Y
+      filters:
+        - multiply: -1
+    field_strength_z:
+      id: mag_z
+      name: Field Strength Z
+    heading:
+      id: mag_heading
+      name: Heading
+      filters:
+        # ESPHome's heading is atan2(-x, y) of the raw axes, -180..180; +180 turns the cup back (mounted by 180°)
+        # and gives the 0..360 the CANopen entity encodes. Without the turn: x < 0 ? x + 360 : x
+        - lambda: 'return x + 180;'
+  - platform: geolocation
+    type: latitude
+    id: gnss_latitude
+    name: Latitude
+  - platform: geolocation
+    type: longitude
+    id: gnss_longitude
+    name: Longitude
+  - platform: geolocation
+    type: altitude
+    id: gnss_altitude
+    name: Altitude
+  - platform: geolocation
+    type: speed
+    id: gnss_speed
+    name: Speed
+  - platform: geolocation
+    type: satellites
+    id: gnss_satellites
+    name: Satellites
+  - platform: geolocation
+    type: hdop
+    id: gnss_hdop
+    name: HDOP
+
+# the same objects and TPDOs as node 0x21 on the bench: maptool reads 0x3A1 / 0x4A1 unchanged
+canopen_entities:
+  entities:
+    - id: gnss_latitude
+      index: 6
+      tpdo: 2
+    - id: gnss_longitude
+      index: 7
+      tpdo: 2
+    - id: gnss_altitude
+      index: 8
+      tpdo: 3
+      size: 2
+      min_value: -500
+      max_value: 9000
+    - id: gnss_speed
+      index: 9
+      tpdo: 3
+      size: 2
+      min_value: 0
+      max_value: 300
+    - id: gnss_hdop
+      index: 10
+      tpdo: 3
+      size: 2
+      min_value: 0
+      max_value: 50
+    - id: gnss_satellites
+      index: 11
+      tpdo: 3
+      size: 1
+      min_value: 0
+      max_value: 255
+    - id: mag_x
+      index: 12
+      tpdo: 4
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: mag_y
+      index: 13
+      tpdo: 4
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: mag_z
+      index: 14
+      tpdo: 4
+      size: 2
+      min_value: -200
+      max_value: 200
+    - id: mag_heading
+      index: 15
+      tpdo: 4
+      size: 2
+      min_value: 0
+      max_value: 360

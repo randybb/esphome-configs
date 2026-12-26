@@ -1,0 +1,382 @@
+---
+# Hardware: car test module "gateway" (veroboard 40x60, home-gitops docs/canopen-nodes.adoc, "Testovacia zostava rpi-dev v aute"):
+# new Seeed XIAO STM32C5, CANopen node 0x11 (see common/xiao_stm32c5_canopen.yaml), AJ26 5 V, 2x XT30(2+2):
+# USB serial (chip ID) 3838333031365105006A003B: /dev/serial/by-id/usb-Zephyr_Project_CDC_ACM_serial_backend_3838333031365105006A003B-if00
+#   XT30 row 1  = car CAN from OBD-II (pin 6 H, pin 14 L, 16 = 12 V, 4/5 GND), no terminator on this side
+#   XT30 row 10 = CANopen, the XIAO's own transceiver (FDCAN2), its 120 R terminator ON: the gateway ends the chain
+# Car CAN: FDCAN1 on the XIAO's bottom pads -> VP1050 (TJA1050 clone, 5 V) module, its 120 R removed:
+#   D12  PB9  FDCAN1 TX -> VP1050 CTX
+#   D11  PB8  FDCAN1 RX <- VP1050 CRX through a 5k1 / 9k1 divider (CRX is 5 V push-pull)
+# Main job now: tell rpi-dev whether the car is on. Ignition = the ECM frame 0x2C1 seen in the last 2 s (it stops right
+# after the engine stops); rpi-dev powers off 3 min after it goes off.
+# Toyota Auris signals as tested on mcu-car-can (ESP32, M5Stamp Pico) in the car, ported here: body, engine, lights,
+# climate, trip computer; all of them CANopen entities, so rpi-dev can log them (later an .srt beside the dashcam video).
+# LISTENONLY by default (no ACK, no frames to the car); the OBD coolant request needs NORMAL and the OBD requests switch.
+substitutions:
+  node_id: "0x11"
+  # LISTENONLY to sniff first, NORMAL for the OBD requests
+  car_can_mode: LISTENONLY
+
+esphome:
+  name: mcu-car-gateway
+  friendly_name: Car Gateway
+
+packages:
+  node: !include common/xiao_stm32c5_canopen.yaml
+
+stm32:
+  framework:
+    overlays:
+      # FDCAN1 gets only its bus clock from the SoC dtsi: the kernel clock source as the board gives FDCAN2
+      app: |
+        &fdcan1 {
+          clocks = <&rcc 0xa0 0x200>, <&rcc 0x8 0x13a00d8>;
+        };
+
+globals:
+  - id: car_frames
+    type: uint32_t
+    initial_value: '0'
+  # CAN ID -> frames seen in the last interval
+  - id: car_ids
+    type: std::map<uint32_t, uint32_t>
+  - id: ecm_last_seen
+    type: uint32_t
+    initial_value: '0'
+
+canbus:
+  - platform: zephyr_can
+    id: car_can
+    instance: fdcan1
+    tx_pin: PB9
+    rx_pin: PB8
+    can_id: 0x7DF
+    bit_rate: 500kbps
+    mode: ${car_can_mode}
+    # ~1000 frames/s on the Auris bus
+    rx_buffer_size: 64
+    on_frame:
+      - can_id: 0
+        can_id_mask: 0
+        then:
+          - lambda: |-
+              id(car_frames)++;
+              id(car_ids)[can_id]++;
+      # ECM frame, gone right after the engine stops (sniffed 2026-11-03)
+      - can_id: 0x2C1
+        then:
+          - lambda: id(ecm_last_seen) = millis();
+      # signals from opendbc toyota_2017.dbc, checked against this car where noted (all from mcu-car-can)
+      # DOOR_LOCKS: byte 2 = unlocked doors bitmask (0x1F all, 0x10 driver, 0x08 passenger, 0x00 locked)
+      - can_id: 0x638
+        then:
+          - lambda: if (x.size() > 2) id(locked).publish_state(x[2] == 0);
+      # BODY_CONTROL_STATE: byte 5 doors open (0x20 FL checked), byte 7 0x10 parking brake, 0x40 belt unlatched
+      - can_id: 0x620
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              id(driver_door).publish_state(x[5] & 0x20);
+              id(passenger_door).publish_state(x[5] & 0x10);
+              id(rear_left_door).publish_state(x[5] & 0x04);
+              id(rear_right_door).publish_state(x[5] & 0x08);
+              id(parking_brake).publish_state(x[7] & 0x10);
+              id(driver_belt).publish_state(!(x[7] & 0x40));
+      # ENGINE_RPM: bytes 0-1 signed x 0.78125 (741 at idle), byte 3 0x08 engine running
+      - can_id: 0x1C4
+        then:
+          - lambda: |-
+              if (x.size() < 4) return;
+              id(engine_rpm).publish_state(int16_t(x[0] << 8 | x[1]) * 0.78125f);
+              id(engine_running).publish_state(x[3] & 0x08);
+      # SPEED: bytes 5-6 x 0.01 km/h
+      - can_id: 0x0B4
+        then:
+          - lambda: if (x.size() > 6) id(speed).publish_state((x[5] << 8 | x[6]) * 0.01f);
+      # LIGHT_STALK: byte 2 0x08 tail, byte 3 0x08 fog, 0x10 parking, 0x20 low, 0x40 high, 0x80 DRL
+      - can_id: 0x622
+        then:
+          - lambda: |-
+              if (x.size() < 4) return;
+              id(tail_light).publish_state(x[2] & 0x08);
+              id(front_fog).publish_state(x[3] & 0x08);
+              id(low_beam).publish_state(x[3] & 0x20);
+              id(high_beam).publish_state(x[3] & 0x40);
+      # BLINKERS_STATE: byte 3 bits 5-4 = 1 left, 2 right, 3 none; 0x08 hazard; bytes 6-7 trip A x 0.1 km
+      - can_id: 0x614
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              id(trip_a).publish_state((x[6] << 8 | x[7]) / 10.0f);
+              uint8_t t = (x[3] >> 4) & 3;
+              id(blinker_left).publish_state(t == 1);
+              id(blinker_right).publish_state(t == 2);
+              id(hazard).publish_state(x[3] & 0x08);
+      # BRAKE_MODULE (older opendbc): byte 0 0x20 = brake pressed (checked)
+      - can_id: 0x224
+        then:
+          - lambda: if (x.size() > 0) id(brake).publish_state(x[0] & 0x20);
+      # climate, sniffed: 0x380 byte 2 0x20 = A/C on
+      - can_id: 0x380
+        then:
+          - lambda: if (x.size() > 2) id(ac_on).publish_state(x[2] & 0x20);
+      # 0x381 byte 1 0x80 = fan auto, byte 2 = fan level
+      - can_id: 0x381
+        then:
+          - lambda: |-
+              if (x.size() < 3) return;
+              id(fan_auto).publish_state(x[1] & 0x80);
+              id(fan_level).publish_state(x[2]);
+      # 0x382 byte 0 = set temperature in 0.5 °C steps, 0x11 = 24 °C
+      - can_id: 0x382
+        then:
+          - lambda: if (x.size() > 0) id(climate_temp).publish_state(15.5f + x[0] / 2.0f);
+      # trip computer, sniffed: 0x615 bytes 6-7 trip B x 0.1 km
+      - can_id: 0x615
+        then:
+          - lambda: if (x.size() > 7) id(trip_b).publish_state((x[6] << 8 | x[7]) / 10.0f);
+      # 0x619 byte 4 outside temp x 0.5 °C (guess), bytes 5-6 range km
+      - can_id: 0x619
+        then:
+          - lambda: |-
+              if (x.size() < 7) return;
+              id(outside_temp).publish_state(x[4] / 2.0f);
+              id(fuel_range).publish_state(x[5] << 8 | x[6]);
+      # 0x61A byte 6 average consumption x 0.1 l/100 km
+      - can_id: 0x61A
+        then:
+          - lambda: if (x.size() > 6) id(avg_consumption).publish_state(x[6] / 10.0f);
+      # 0x61C byte 6 hours (guess), byte 7 minutes of drive time since start; FF:FE with the engine off
+      - can_id: 0x61C
+        then:
+          - lambda: if (x.size() > 7 && x[6] != 0xFF) id(drive_time).publish_state(x[6] * 60 + x[7]);
+      # 0x396 byte 0 0x02 = reverse gear (sniffed 3x)
+      - can_id: 0x396
+        then:
+          - lambda: if (x.size() > 0) id(reverse).publish_state(x[0] & 0x02);
+      # UI_SETTING: bytes 4-7 odometer
+      - can_id: 0x611
+        then:
+          - lambda: |-
+              if (x.size() < 8) return;
+              id(odometer).publish_state(uint32_t(x[4]) << 24 | x[5] << 16 | x[6] << 8 | x[7]);
+      # OBD-II answer of the ECM: mode 01 PID 05 coolant = A - 40
+      - can_id: 0x7E8
+        then:
+          - lambda: if (x.size() > 3 && x[1] == 0x41 && x[2] == 0x05) id(coolant).publish_state(x[3] - 40.0f);
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          id(car_frame_rate).publish_state(id(car_frames) / 5.0f);
+          id(car_id_count).publish_state(id(car_ids).size());
+          ESP_LOGI("car", "%" PRIu32 " frames, %u IDs in 5 s", id(car_frames), (unsigned) id(car_ids).size());
+          for (auto &[can_id, n] : id(car_ids))
+            ESP_LOGD("car", "  0x%03" PRIX32 " %" PRIu32 "x", can_id, n);
+          id(car_frames) = 0;
+          id(car_ids).clear();
+  # OBD request (mode 01 PID 05); goes out only in NORMAL mode with the switch on
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            switch.is_on: obd_requests
+          then:
+            - canbus.send:
+                canbus_id: car_can
+                can_id: 0x7DF
+                data: [0x02, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00]
+  # the 20 on/off signals as one number for a TPDO (bits as in body_flags below)
+  - interval: 200ms
+    then:
+      - lambda: |-
+          const bool b[] = {id(locked).state, id(driver_door).state, id(passenger_door).state, id(rear_left_door).state,
+                            id(rear_right_door).state, id(parking_brake).state, id(driver_belt).state, id(ignition).state,
+                            id(engine_running).state, id(brake).state, id(reverse).state, id(blinker_left).state,
+                            id(blinker_right).state, id(hazard).state, id(tail_light).state, id(low_beam).state,
+                            id(high_beam).state, id(front_fog).state, id(ac_on).state, id(fan_auto).state};
+          uint32_t v = 0;
+          for (size_t i = 0; i < sizeof(b); i++)
+            v |= uint32_t(b[i]) << i;
+          if (v != id(body_flags).state)
+            id(body_flags).publish_state(v);
+
+switch:
+  # OBD requests while testing (needs car_can_mode: NORMAL); later driven by ignition
+  - platform: template
+    id: obd_requests
+    name: OBD requests
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+sensor:
+  - platform: template
+    id: car_frame_rate
+    name: Car CAN Frames
+    unit_of_measurement: frames/s
+    accuracy_decimals: 0
+  - platform: template
+    id: car_id_count
+    name: Car CAN IDs
+    accuracy_decimals: 0
+  # bit 0 locked, 1-4 doors driver/passenger/rear left/rear right, 5 parking brake, 6 driver belt, 7 ignition,
+  # 8 engine running, 9 brake, 10 reverse, 11-13 blinker left/right/hazard, 14 tail, 15 low, 16 high, 17 fog,
+  # 18 A/C, 19 fan auto
+  - platform: template
+    id: body_flags
+    name: Body flags
+    accuracy_decimals: 0
+  - platform: template
+    id: engine_rpm
+    name: Engine RPM
+    unit_of_measurement: rpm
+    accuracy_decimals: 0
+    filters:
+      - throttle: 200ms
+  - platform: template
+    id: speed
+    name: Speed
+    unit_of_measurement: km/h
+    accuracy_decimals: 1
+    filters:
+      - throttle: 200ms
+  - platform: template
+    id: coolant
+    name: Coolant
+    unit_of_measurement: °C
+    accuracy_decimals: 0
+  - platform: template
+    id: fan_level
+    name: Fan level
+    accuracy_decimals: 0
+    filters:
+      - delta: 1
+  - platform: template
+    id: climate_temp
+    name: Climate set temperature
+    unit_of_measurement: °C
+    accuracy_decimals: 1
+    filters:
+      - delta: 0.4
+  - platform: template
+    id: trip_a
+    name: Trip A
+    unit_of_measurement: km
+    accuracy_decimals: 1
+    filters:
+      - delta: 0.1
+  - platform: template
+    id: trip_b
+    name: Trip B
+    unit_of_measurement: km
+    accuracy_decimals: 1
+    filters:
+      - delta: 0.1
+  - platform: template
+    id: outside_temp
+    name: Outside temperature
+    unit_of_measurement: °C
+    accuracy_decimals: 1
+    filters:
+      - delta: 0.4
+  - platform: template
+    id: fuel_range
+    name: Range
+    unit_of_measurement: km
+    accuracy_decimals: 0
+    filters:
+      - delta: 1
+  - platform: template
+    id: avg_consumption
+    name: Average consumption
+    unit_of_measurement: l/100km
+    accuracy_decimals: 1
+    filters:
+      - delta: 0.05
+  - platform: template
+    id: drive_time
+    name: Drive time
+    unit_of_measurement: min
+    accuracy_decimals: 0
+    filters:
+      - delta: 1
+  - platform: template
+    id: odometer
+    name: Odometer
+    unit_of_measurement: km
+    accuracy_decimals: 0
+    filters:
+      - delta: 1
+
+binary_sensor:
+  - {platform: template, id: locked, name: Locked}
+  - {platform: template, id: driver_door, name: Driver door}
+  - {platform: template, id: passenger_door, name: Passenger door}
+  - {platform: template, id: rear_left_door, name: Rear left door}
+  - {platform: template, id: rear_right_door, name: Rear right door}
+  - {platform: template, id: parking_brake, name: Parking brake}
+  - {platform: template, id: driver_belt, name: Driver seatbelt}
+  - {platform: template, id: tail_light, name: Tail lights}
+  - {platform: template, id: front_fog, name: Front fog lights}
+  - {platform: template, id: low_beam, name: Low beam}
+  - {platform: template, id: high_beam, name: High beam}
+  - {platform: template, id: blinker_left, name: Blinker left}
+  - {platform: template, id: blinker_right, name: Blinker right}
+  - {platform: template, id: hazard, name: Hazard lights}
+  - {platform: template, id: brake, name: Brake pressed}
+  - {platform: template, id: ac_on, name: AC}
+  - {platform: template, id: fan_auto, name: Fan auto}
+  - {platform: template, id: reverse, name: Reverse}
+  - {platform: template, id: engine_running, name: Engine running}
+  - platform: template
+    id: ignition
+    name: Ignition
+    lambda: return id(ecm_last_seen) != 0 && millis() - id(ecm_last_seen) < 2000;
+
+# TPDO 0/1 come from the package (LED, pitch/roll/IMU temperature), 7 is the OD writer's. The on/off signals go in
+# TPDO 6 as body_flags; each one is also its own entity (SDO, discovery names), without a TPDO.
+canopen_entities:
+  entities:
+    # TPDO 2 (0x391): the fast ones
+    - {id: engine_rpm, index: 6, tpdo: 2, size: 2, min_value: 0, max_value: 10000}
+    - {id: speed, index: 7, tpdo: 2, size: 2, min_value: 0, max_value: 300}
+    - {id: car_frame_rate, index: 8, tpdo: 2, size: 2, min_value: 0, max_value: 10000}
+    - {id: car_id_count, index: 9, tpdo: 2, size: 2, min_value: 0, max_value: 2048}
+    # TPDO 3: temperatures, range, consumption
+    - {id: outside_temp, index: 10, tpdo: 3, size: 2, min_value: -40, max_value: 85}
+    - {id: coolant, index: 11, tpdo: 3, size: 2, min_value: -40, max_value: 215}
+    - {id: fuel_range, index: 12, tpdo: 3, size: 2, min_value: 0, max_value: 2000}
+    - {id: avg_consumption, index: 13, tpdo: 3, size: 2, min_value: 0, max_value: 50}
+    # TPDO 4: trips (float32)
+    - {id: trip_a, index: 14, tpdo: 4}
+    - {id: trip_b, index: 15, tpdo: 4}
+    # TPDO 5: odometer (float32), drive time, climate
+    - {id: odometer, index: 18, tpdo: 5}
+    - {id: drive_time, index: 19, tpdo: 5, size: 2, min_value: 0, max_value: 1440}
+    - {id: fan_level, index: 20, tpdo: 5, size: 1, min_value: 0, max_value: 254}
+    - {id: climate_temp, index: 21, tpdo: 5, size: 1, min_value: 15, max_value: 32}
+    # TPDO 6 (0x411): the on/off signals (float32 LE, holds the 20 bits exactly), byte 4 ignition
+    - {id: body_flags, index: 22, tpdo: 6}
+    - {id: locked, index: 23}
+    - {id: driver_door, index: 24}
+    - {id: passenger_door, index: 25}
+    - {id: rear_left_door, index: 26}
+    - {id: rear_right_door, index: 27}
+    - {id: parking_brake, index: 28}
+    - {id: driver_belt, index: 29}
+    # ignition also as its own byte: rpi-dev shuts down 3 min after it goes off (or the gateway's heartbeat stops)
+    - {id: ignition, index: 30, tpdo: 6}
+    - {id: engine_running, index: 31}
+    - {id: brake, index: 32}
+    - {id: reverse, index: 33}
+    - {id: blinker_left, index: 34}
+    - {id: blinker_right, index: 35}
+    - {id: hazard, index: 36}
+    - {id: tail_light, index: 37}
+    - {id: low_beam, index: 38}
+    - {id: high_beam, index: 39}
+    - {id: front_fog, index: 40}
+    - {id: ac_on, index: 41}
+    - {id: fan_auto, index: 42}
+    - {id: obd_requests, index: 43}
