@@ -1,7 +1,9 @@
 ---
 # Hardware: Seeed Studio XIAO ESP32-C5 (its own radio in 802.11p for ITS-G5) + WCMCU-230 (SN65HVD230) CAN
 # transceiver with its 120 R terminator. Node of the LTE tracker (mcu-tracker), no Wi-Fi: frames go on CAN
-# as in home-gitops docs/canopen-nodes.adoc, section "ITS-G5 prijímač". Flash by USB.
+# as in home-gitops docs/canopen-nodes.adoc, section "ITS-G5 prijímač".
+# CANopen node 0x25 for OTA over CAN: with the tracker's CAN on the car's bus, from maptool's /firmware.html on rpi-dev;
+# the first flash by USB, with BAT+ off the 3V3 rail (the charger would push up to 4.2 V into it).
 # Pinout:
 #   GPIO9   D9   -> can_bus (canbus esp32_can tx_pin) -> WCMCU-230 CTX
 #   GPIO10  D10  <- can_bus (canbus esp32_can rx_pin) <- WCMCU-230 CRX
@@ -35,6 +37,10 @@ external_components:
   - source: github://randybb/esphome-components
     components: [its_g5_receiver]
     refresh: 1d
+  # OTA over CAN (canopen_entities' ota platform); the canopen hub comes with ESPHome dev, as on mcu-can-node-1
+  - source: github://mrk-its/esphome-canopen@canopen_entities
+    components: [canopen_entities]
+    refresh: 1d
 
 logger:
 
@@ -52,6 +58,34 @@ canbus:
     # A MAPEM is ~100-200 frames: queue them, and wait a little for room instead of dropping
     tx_queue_len: 64
     tx_enqueue_timeout: 2ms
+    # an SDO block (16 frames back to back, OTA) overflows the IDF default of 5
+    rx_queue_len: 32
+
+canopen:
+  - id: can_gate
+    canbus_id: can_bus
+    node_id: 0x25
+    device_name: tracker-v2x
+    heartbeat_interval: 5s
+
+canopen_entities:
+  canopen_id: can_gate
+  entities:
+    - id: packets_received
+      index: 1
+      tpdo: 0
+      size: 4
+    - id: packets_dropped
+      index: 2
+      tpdo: 0
+      size: 4
+
+ota:
+  - platform: canopen_entities
+    canopen_id: can_gate
+
+# confirms the new image after a good boot, else the bootloader rolls back
+safe_mode:
 
 its_g5_receiver:
   id: g5
@@ -70,6 +104,8 @@ sensor:
   - platform: its_g5_receiver
     its_g5_receiver_id: g5
     packets_received:
+      id: packets_received
       name: Packets Received
     packets_dropped:
+      id: packets_dropped
       name: Packets Dropped
