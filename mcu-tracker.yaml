@@ -97,6 +97,10 @@ packages:
 # Off after every boot, turned on by the Wi-Fi switch over MQTT or a mesh command. The default route while
 # connected, for new connections only: network_changed reconnects MQTT
 wifi:
+  networks:
+    - id: !remove wifi_iot
+    - ssid: !secret wifi_ssid_0  # at home and the tablet's hotspot
+      password: !secret wifi_password_0
   enable_on_boot: false
   on_connect:
     - script.execute: network_changed
