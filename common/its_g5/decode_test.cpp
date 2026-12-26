@@ -31,12 +31,21 @@ int main() {
   assert(due(i.addr, 1000, 1000) && !due(i.addr, 1999, 1000) && due(2, 1999, 1000) && due(i.addr, 2000, 1000));
   assert(i.payload == f.size() - 10 && f[i.payload] == 0xA0);
 
-  // CAN: station frames + MSG_START + 2 MSG_DATA (8 + 2 bytes)
+  // CAN: station frames + 11 MSG_HEAD (the 85 bytes before the message) + MSG_START + 2 MSG_DATA (8 + 2 bytes)
   struct Frame { uint32_t id; std::vector<uint8_t> d; };
   std::vector<Frame> bus;
   auto send = [&](uint32_t id, const uint8_t *d, size_t n) { bus.push_back({id, {d, d + n}}); return true; };
   const uint16_t key = its_g5_can::station_key(i.addr);
-  assert(its_g5_can::forward(f, i, -71.6f, 10000, send) == 5);
+  assert(i.payload == 85 && its_g5_can::forward(f, i, -71.6f, 10000, send) == 16);
+  std::vector<uint8_t> packet;
+  for (size_t k = 0; k < 11; k++) {
+    assert(bus[2 + k].id == 0x1E120001u + k);
+    packet.insert(packet.end(), bus[2 + k].d.begin(), bus[2 + k].d.end());
+  }
+  bus.erase(bus.begin() + 2, bus.begin() + 13);
+  packet.insert(packet.end(), bus[3].d.begin(), bus[3].d.end());
+  packet.insert(packet.end(), bus[4].d.begin(), bus[4].d.end());
+  assert(packet == f);  // head + message = the packet as heard
   assert(bus[0].id == (0x1E010000u | key) && bus[1].id == (0x1E020000u | key));
   assert(bus[0].d[0] == 0x40 && bus[0].d[3] == 0x1C);              // lat 481528384 LE
   assert(bus[1].d[0] == 0x6E && bus[1].d[1] == 0x05);              // 1390 * 0.01 m/s
@@ -47,7 +56,7 @@ int main() {
   assert(bus[4].id == 0x1E110002u && bus[4].d.size() == 2 && bus[4].d[1] == 0xA9);
   bus.clear();
   assert(its_g5_can::forward(f, i, -70, 10500, send) == 0);        // both rate limited
-  assert(its_g5_can::forward(f, i, -70, 11000, send) == 5 && bus[2].id == 0x1E101000u);  // next seq
+  assert(its_g5_can::forward(f, i, -70, 11000, send) == 16 && bus[13].id == 0x1E101000u);  // next seq
 
   f[30] = 0x48; assert(!parse(f, i));  // not GeoNetworking
   std::puts("ok");

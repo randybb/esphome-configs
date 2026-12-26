@@ -1,7 +1,8 @@
 #pragma once
 // ITS-G5 receiver -> CAN, protocol in home-gitops docs/canopen-nodes.adoc, section "ITS-G5 prijímač":
 // 29-bit IDs 0x1E<type><arg>, little endian. STATION_POS + STATION_INFO 1 Hz per station, the facility
-// message (UPER as received) as MSG_START + MSG_DATA frames, rate limited per station and port.
+// message (UPER as received) as MSG_START + MSG_DATA frames, rate limited per station and port. Before it
+// MSG_HEAD: the packet's bytes in front of the message (802.11 to BTP), so head + message = the packet as heard.
 // send(id, data, len) puts one extended frame on the bus and returns false if it could not.
 
 #include <cmath>
@@ -14,7 +15,7 @@
 namespace its_g5_can {
 
 static constexpr uint32_t BASE = 0x1E000000;
-static constexpr uint32_t STATION_POS = 0x01, STATION_INFO = 0x02, MSG_START = 0x10, MSG_DATA = 0x11;
+static constexpr uint32_t STATION_POS = 0x01, STATION_INFO = 0x02, MSG_START = 0x10, MSG_DATA = 0x11, MSG_HEAD = 0x12;
 
 inline uint32_t can_id(uint32_t type, uint32_t arg) { return BASE | type << 16 | (arg & 0xFFFF); }
 
@@ -73,6 +74,12 @@ size_t forward(const std::vector<uint8_t> &frame, const its_g5_decode::Info &i, 
   if (len > 4095 * 8)
     return sent;
   const uint8_t s = seq++ & 0x0F;
+  // Without it the message is still good: a frame that could not be sent only ends the head
+  for (size_t index = 1, off = 0; off < i.payload; index++, off += 8) {
+    if (!send(can_id(MSG_HEAD, s << 12 | index), frame.data() + off, i.payload - off < 8 ? i.payload - off : 8))
+      break;
+    sent++;
+  }
   uint8_t start[8];
   le16(start, key);
   le16(start + 2, i.port);
