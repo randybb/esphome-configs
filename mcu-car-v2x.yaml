@@ -34,10 +34,11 @@ external_components:
   - source: github://pr#24347
     components: [esp32_can]
     refresh: 1h
-  # hn/esphome-its-g5 waits for a network before it starts receiving, here there is none
-  - source: github://randybb/esphome-components
+  # hn/esphome-its-g5 waits for a network before it starts receiving, here there is none; the branch starts
+  # without one and has enable / disable (to be a PR for hn)
+  - source: github://randybb/esphome-its-g5@enable-disable
     components: [its_g5_receiver]
-    refresh: 1d
+    refresh: 1h
   # OTA over CAN (canopen_entities' ota platform); the canopen hub comes with ESPHome dev, as on mcu-can-node-1
   - source: github://mrk-its/esphome-canopen@canopen_entities
     components: [canopen_entities]
@@ -61,6 +62,21 @@ canbus:
     tx_enqueue_timeout: 2ms
     # an SDO block (16 frames back to back, OTA) overflows the IDF default of 5
     rx_queue_len: 32
+    on_frame:
+      # PING from maptool every 10 s (type 0x00, home-gitops docs/canopen-nodes.adoc)
+      - can_id: 0x1E000000
+        use_extended_id: true
+        then:
+          - script.execute: listener
+
+# The radio is on only while somebody takes what it hears: off a minute after rpi-dev's last PING
+script:
+  - id: listener
+    mode: restart
+    then:
+      - its_g5_receiver.enable:
+      - delay: 60s
+      - its_g5_receiver.disable:
 
 canopen:
   - id: can_gate
@@ -80,6 +96,9 @@ canopen_entities:
       index: 2
       tpdo: 0
       size: 4
+    - id: receiving
+      index: 3
+      tpdo: 1
 
 ota:
   - platform: canopen_entities
@@ -92,6 +111,7 @@ its_g5_receiver:
   id: g5
   channel: 5900  # G5CC
   broadcast_only: true
+  enable_on_boot: false  # script listener
   on_packet:
     - lambda: |-
         if (!its_g5_decode::handle(x))
@@ -100,6 +120,12 @@ its_g5_receiver:
         its_g5_can::forward(x, i, rssi, millis(), [](uint32_t can_id, const uint8_t *d, size_t n) {
           return id(can_bus).send_data(can_id, true, false, d, n) == canbus::ERROR_OK;
         });
+
+binary_sensor:
+  - platform: template
+    id: receiving
+    name: Receiving
+    lambda: return id(g5).is_receiving();
 
 sensor:
   - platform: its_g5_receiver
