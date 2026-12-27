@@ -34,9 +34,9 @@ external_components:
   - source: github://pr#24347
     components: [esp32_can]
     refresh: 1h
-  # hn/esphome-its-g5 waits for a network before it starts receiving, here there is none; the branch starts
-  # without one and has enable / disable (to be a PR for hn)
-  - source: github://randybb/esphome-its-g5@enable-disable
+  # hn/esphome-its-g5 with both our open PRs: starts without a network and has enable / disable (#4),
+  # frames without 8 bytes of leftover memory at the end (#5). Back to hn's main once they are merged.
+  - source: github://randybb/esphome-its-g5@car
     components: [its_g5_receiver]
     refresh: 1h
   # OTA over CAN (canopen_entities' ota platform); the canopen hub comes with ESPHome dev, as on mcu-can-node-1
