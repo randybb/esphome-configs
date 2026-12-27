@@ -348,6 +348,13 @@ binary_sensor:
     id: ignition
     name: Ignition
     lambda: return id(ecm_last_seen) != 0 && millis() - id(ecm_last_seen) < 2000;
+    # the ECM's last frame leaves the idle rpm behind, and TPDO 2 would repeat it with every new frame rate:
+    # rpi-dev would take the engine for running
+    on_release:
+      - lambda: |-
+          id(engine_rpm).publish_state(0);
+          id(speed).publish_state(0);
+          id(engine_running).publish_state(false);
 
 # TPDO 0 comes from the package (LED), 1 was its IMU, 7 is the OD writer's. The on/off signals go in
 # TPDO 6 as body_flags; each one is also its own entity (SDO, discovery names), without a TPDO.
