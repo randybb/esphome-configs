@@ -24,6 +24,17 @@ esphome:
 packages:
   node: !include common/xiao_stm32c5_canopen.yaml
 
+# The board's IMU isn't used here, pitch / roll come from mcu-car-gnss
+i2c:
+  - id: !remove i2c_imu
+
+motion:
+  - id: !remove imu
+
+number:
+  - id: !remove pitch_offset
+  - id: !remove roll_offset
+
 stm32:
   framework:
     overlays:
@@ -203,6 +214,7 @@ interval:
             id(body_flags).publish_state(v);
 
 switch:
+  - id: !remove level_imu
   # OBD requests while testing (needs car_can_mode: NORMAL); later driven by ignition
   - platform: template
     id: obd_requests
@@ -211,6 +223,9 @@ switch:
     restore_mode: ALWAYS_OFF
 
 sensor:
+  - id: !remove imu_temp
+  - id: !remove pitch
+  - id: !remove roll
   - platform: template
     id: car_frame_rate
     name: Car CAN Frames
@@ -334,10 +349,16 @@ binary_sensor:
     name: Ignition
     lambda: return id(ecm_last_seen) != 0 && millis() - id(ecm_last_seen) < 2000;
 
-# TPDO 0/1 come from the package (LED, pitch/roll/IMU temperature), 7 is the OD writer's. The on/off signals go in
+# TPDO 0 comes from the package (LED), 1 was its IMU, 7 is the OD writer's. The on/off signals go in
 # TPDO 6 as body_flags; each one is also its own entity (SDO, discovery names), without a TPDO.
 canopen_entities:
   entities:
+    - id: !remove pitch
+    - id: !remove roll
+    - id: !remove imu_temp
+    - id: !remove level_imu
+    - id: !remove pitch_offset
+    - id: !remove roll_offset
     # TPDO 2 (0x391): the fast ones
     - {id: engine_rpm, index: 6, tpdo: 2, size: 2, min_value: 0, max_value: 10000}
     - {id: speed, index: 7, tpdo: 2, size: 2, min_value: 0, max_value: 300}
