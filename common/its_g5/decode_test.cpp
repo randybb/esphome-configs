@@ -68,6 +68,24 @@ int main() {
     assert(its_g5_can::forward(part, m, -70, 20200, send) == 0 && its_g5_can::forward(f, m, -70, 20300, send) == 0);
     assert(its_g5_can::forward(f, m, -70, 80100, send) > 2);
   }
+  // warnings: one per event in 5 s; another event or the cancellation of this one goes at once
+  {
+    Info w = i;
+    w.port = 2002;
+    std::vector<uint8_t> d(f.begin(), f.begin() + i.payload);
+    const uint8_t denm[] = {0x02,0x01,0xde,0xad,0xbe,0xef, 0x80,0x09,0x1a,0x2b,0x3c,0x09,0x1a,0x14, 0x5f,0x68,0x0b,0x00};
+    d.insert(d.end(), denm, denm + sizeof(denm));
+    auto passes = [&](uint32_t now) { return its_g5_can::forward(d, w, -70, now, send) > 2; };
+    assert(passes(200000));
+    d.back() ^= 1;  // the same event, a new speed
+    assert(!passes(200100));
+    d[i.payload + 12] ^= 1;  // another sequence number
+    assert(passes(200200));
+    d[i.payload + 6] ^= 0x20;  // it's cancelled
+    assert(passes(200300) && !passes(200400) && passes(205300));
+    d.resize(i.payload + 3);  // cut short: no read past the end
+    passes(300000);
+  }
 
   f[30] = 0x48; assert(!parse(f, i));  // not GeoNetworking
   std::puts("ok");

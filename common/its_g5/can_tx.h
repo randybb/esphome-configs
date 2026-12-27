@@ -31,8 +31,8 @@ inline void le32(uint8_t *p, uint32_t v) {
 }
 
 // Minimum time between two messages of a station on a port.
-// ponytail: DENM is limited to one per 5 s per station even when it changed; the spec's "on change" for it
-// and the 10 kB/s bus budget are not implemented yet.
+// ponytail: an event's DENM is limited to one per 5 s even when it changed (speed, position); the 10 kB/s
+// bus budget is not implemented yet.
 inline uint32_t period_ms(uint16_t port) {
   switch (port) {
     case 2002: return 5000;                // DENM
@@ -43,11 +43,16 @@ inline uint32_t period_ms(uint16_t port) {
 
 // What a message's rate limit counts as the same. A big map comes in parts (layerID; K5 in Banska Bystrica),
 // one MAPEM each from the same station: there, and for IVIM, every different message has its own 60 s.
+// DENM: every event (actionID), and its cancellation, has its own 5 s, so a car's hard braking isn't lost behind
+// its "traffic jam" and an RSU's roadworks don't hide each other. In UPER that's the 8 bytes after the
+// ItsPduHeader: which optional fields there are (termination among them), actionID, then the top 7 bits of detectionTime.
 inline uint64_t limit_key(const std::vector<uint8_t> &frame, const its_g5_decode::Info &i) {
   uint64_t key = i.addr ^ (uint64_t(i.port) << 48) ^ 0x8000000000000000ULL;
-  if (i.port == 2003 || i.port == 2006) {
+  if (i.port == 2002 || i.port == 2003 || i.port == 2006) {
+    const size_t from = i.port == 2002 ? i.payload + 6 : i.payload;
+    const size_t to = i.port == 2002 && from + 8 < frame.size() ? from + 8 : frame.size();
     uint32_t hash = 2166136261u;  // FNV-1a
-    for (size_t k = i.payload; k < frame.size(); k++)
+    for (size_t k = from; k < to; k++)
       hash = (hash ^ frame[k]) * 16777619u;
     key ^= hash;
   }
@@ -80,7 +85,7 @@ size_t forward(const std::vector<uint8_t> &frame, const its_g5_decode::Info &i, 
 
   if (i.payload == 0 || i.payload >= frame.size())
     return sent;
-  // Own slot per station and port (a map: per part), apart from the station's 1 Hz slot above
+  // Own slot per station and port (a map: per part, DENM: per event), apart from the station's 1 Hz slot above
   if (!its_g5_decode::due(limit_key(frame, i), now, period_ms(i.port)))
     return sent;
   const size_t len = frame.size() - i.payload;
