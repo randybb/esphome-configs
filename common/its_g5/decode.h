@@ -159,12 +159,12 @@ inline bool handle(const std::vector<uint8_t> &frame) {
 }
 
 // Rate limit per station: true if addr was not let through in the last period_ms.
-// ponytail: 32 slots, the oldest is evicted; with more stations in range some publish more often.
+// ponytail: 64 slots, the oldest is evicted; with more stations in range some publish more often.
 inline bool due(uint64_t addr, uint32_t now, uint32_t period_ms) {
   static struct {
     uint64_t addr;
     uint32_t ms;
-  } slots[32]{};
+  } slots[64]{};
   auto *slot = &slots[0];
   for (auto &s : slots) {
     if (s.addr == addr) {

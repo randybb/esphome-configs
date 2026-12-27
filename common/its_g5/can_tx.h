@@ -31,14 +31,27 @@ inline void le32(uint8_t *p, uint32_t v) {
 }
 
 // Minimum time between two messages of a station on a port.
-// ponytail: DENM is limited to one per 5 s per station even when it changed, and MAPEM/IVIM to one per
-// 60 s; the spec's "on change" and the 10 kB/s bus budget are not implemented yet.
+// ponytail: DENM is limited to one per 5 s per station even when it changed; the spec's "on change" for it
+// and the 10 kB/s bus budget are not implemented yet.
 inline uint32_t period_ms(uint16_t port) {
   switch (port) {
     case 2002: return 5000;                // DENM
     case 2003: case 2006: return 60000;    // MAPEM, IVIM
     default: return 1000;                  // CAM, SPATEM, CPM, VAM, others
   }
+}
+
+// What a message's rate limit counts as the same. A big map comes in parts (layerID; K5 in Banska Bystrica),
+// one MAPEM each from the same station: there, and for IVIM, every different message has its own 60 s.
+inline uint64_t limit_key(const std::vector<uint8_t> &frame, const its_g5_decode::Info &i) {
+  uint64_t key = i.addr ^ (uint64_t(i.port) << 48) ^ 0x8000000000000000ULL;
+  if (i.port == 2003 || i.port == 2006) {
+    uint32_t hash = 2166136261u;  // FNV-1a
+    for (size_t k = i.payload; k < frame.size(); k++)
+      hash = (hash ^ frame[k]) * 16777619u;
+    key ^= hash;
+  }
+  return key;
 }
 
 static uint8_t seq = 0;
@@ -67,8 +80,8 @@ size_t forward(const std::vector<uint8_t> &frame, const its_g5_decode::Info &i, 
 
   if (i.payload == 0 || i.payload >= frame.size())
     return sent;
-  // Own slot per station and port, apart from the station's 1 Hz slot above
-  if (!its_g5_decode::due(i.addr ^ (uint64_t(i.port) << 48) ^ 0x8000000000000000ULL, now, period_ms(i.port)))
+  // Own slot per station and port (a map: per part), apart from the station's 1 Hz slot above
+  if (!its_g5_decode::due(limit_key(frame, i), now, period_ms(i.port)))
     return sent;
   const size_t len = frame.size() - i.payload;
   if (len > 4095 * 8)

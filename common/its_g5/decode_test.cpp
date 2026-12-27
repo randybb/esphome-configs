@@ -57,6 +57,17 @@ int main() {
   bus.clear();
   assert(its_g5_can::forward(f, i, -70, 10500, send) == 0);        // both rate limited
   assert(its_g5_can::forward(f, i, -70, 11000, send) == 16 && bus[13].id == 0x1E101000u);  // next seq
+  // a map in parts: each part once a minute, not one part per station
+  {
+    auto part = f;
+    Info m = i;
+    m.port = 2003;
+    assert(its_g5_can::forward(part, m, -70, 20000, send) > 2);
+    part.back() ^= 1;
+    assert(its_g5_can::forward(part, m, -70, 20100, send) > 2);
+    assert(its_g5_can::forward(part, m, -70, 20200, send) == 0 && its_g5_can::forward(f, m, -70, 20300, send) == 0);
+    assert(its_g5_can::forward(f, m, -70, 80100, send) > 2);
+  }
 
   f[30] = 0x48; assert(!parse(f, i));  // not GeoNetworking
   std::puts("ok");
