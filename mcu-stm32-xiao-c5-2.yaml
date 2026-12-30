@@ -1,9 +1,9 @@
 ---
 # Hardware: Seeed XIAO STM32C5 #2, CANopen node 0x21 (see common/xiao_stm32c5_canopen.yaml)
 # USB serial: 38383330313651050045004F
-# GNSS + magnetometer module (u-blox 6 NEO-6M + HMC5883L 0x1E):
-#   D6/D7 (usart1, PA9 TX -> module RX, PA10 RX <- module TX), 9600 baud
-#   D4/D5 (i2c1, PB7 SDA, PB6 SCL) -> HMC5883L (i2c2 = on-board IMU)
+# GNSS + magnetometer module M10FLY (u-blox M10 + QMC5883L 0x0D):
+#   D6/D7 (usart1, PA9 TX -> module RX, PA10 RX <- module TX), 115200 baud
+#   D4/D5 (i2c1, PB7 SDA, PB6 SCL) -> QMC5883L (i2c2 = on-board IMU)
 # Seeed Grove IMU 9DOF on the same i2c1: ICM20600 0x69 (icm20600), AK09918 0x0C (ak09918)
 substitutions:
   node_id: "0x21"
@@ -16,15 +16,10 @@ packages:
   node: !include common/xiao_stm32c5_canopen.yaml
 
 external_components:
-  # TEMP: esphome#23301 (geolocation hub + ubx) needs dev's sensor_schema(kind=...), which the zephyr fork lacks;
-  # .esphome/backport-geolocation is a copy of the PR at 9255a3936 with kind= replaced by unit_of_measurement.
-  # Switch back to github://pr#23301 once the fork is rebased.
-  - source:
-      type: local
-      path: .esphome/backport-geolocation/components
-    components: [geolocation, ubx]
+  # TEMP: esphome#23301 (geolocation hub + ubx), backported for the zephyr fork in esphome-components;
+  # back to github://pr#23301 once the fork has dev's sensor_schema(kind=...)
   - source: github://randybb/esphome-components
-    components: [icm20600, ak09918]
+    components: [geolocation, ubx, icm20600, ak09918]
     refresh: 1h
 
 i2c:
@@ -34,7 +29,34 @@ i2c:
 uart:
   - id: uart_gnss
     port: "&usart1"
-    baud_rate: 9600
+    baud_rate: 115200
+
+# TEMP: ubx state to the log (setup lines don't reach the USB log)
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          static uint8_t ticks = 0;
+          if (++ticks == 3)
+            id(gnss_receiver)->dump_config();
+          if (ticks % 6 == 0) {
+            // TEST: CFG-VALSET, RAM layer: CFG-SIGNAL-GLO_ENA (0x10310025) = 0, again each minute in case the receiver restarted
+            static const uint8_t valset[] = {0xB5, 0x62, 0x06, 0x8A, 0x09, 0x00, 0x00, 0x01, 0x00, 0x00,
+                                             0x25, 0x00, 0x31, 0x10, 0x00, 0, 0};
+            uint8_t frame[sizeof(valset)];
+            memcpy(frame, valset, sizeof(frame));
+            uint8_t a = 0, b = 0;
+            for (size_t i = 2; i < sizeof(frame) - 2; i++) {
+              a += frame[i];
+              b += a;
+            }
+            frame[sizeof(frame) - 2] = a;
+            frame[sizeof(frame) - 1] = b;
+            id(uart_gnss).write_array(frame, sizeof(frame));
+          }
+          const auto &d = id(gnss_receiver)->get_data();
+          ESP_LOGI("gnss_dbg", "valid=0x%04X updated=0x%04X sats=%u hdop_e2=%u lat_e7=%" PRId32 " lon_e7=%" PRId32,
+                   d.valid, d.updated, d.satellites, (unsigned) d.hdop_e2, d.latitude_e7, d.longitude_e7);
 
 # Grove IMU 9DOF: the same pitch/roll/temperature as the on-board IMU
 motion:
@@ -50,9 +72,9 @@ geolocation:
     update_interval: 1s
 
 sensor:
-  - platform: hmc5883l
+  - platform: qmc5883l
     i2c_id: i2c_mag
-    address: 0x1E
+    address: 0x0D
     update_interval: 5s
     field_strength_x:
       id: mag_x
@@ -157,7 +179,7 @@ canopen_entities:
       size: 1
       min_value: 0
       max_value: 255
-    # HMC5883L, uint16 scaled: ~0.006 µT / ~0.0055°
+    # QMC5883L, uint16 scaled: ~0.006 µT / ~0.0055°
     - id: mag_x
       index: 12
       tpdo: 4
