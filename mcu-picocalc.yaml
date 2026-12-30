@@ -1,0 +1,195 @@
+---
+# Hardware: ClockworkPi PicoCalc (mainboard V2.0) with a Waveshare ESP32-S3-Pico (ESP32-S3R2, 16 MB flash, 2 MB quad PSRAM)
+# in place of the Pico. Testbed for the ESP32-P4 module later (pin map for both in clockwork-picocalc/README.adoc).
+# The STM32 runs the Kefyros BIOS (jcs BIOS with UART_PICO_INTERFACE): keyboard, battery and backlights over UART.
+# The red LED next to the USB-C is the power LED (not on a GPIO).
+# Pinout (Pico pin names from the PicoCalc schematic):
+#   GPIO21  on-board WS2812            -> rgb_led (light esp32_rmt_led_strip), also status
+#   GPIO33  GP8  UART1 TX -> STM32     -> uart_keyboard (uart tx_pin)
+#   GPIO34  GP9  UART1 RX <- STM32     -> uart_keyboard (uart rx_pin)
+#   GPIO35  GP10 LCD SCK               -> spi_lcd (spi clk_pin)
+#   GPIO36  GP11 LCD MOSI              -> spi_lcd (spi mosi_pin)
+#   GPIO37  GP12 LCD MISO              unused (write only)
+#   GPIO38  GP13 LCD CS                -> display_lcd (display mipi_spi cs_pin)
+#   GPIO39  GP14 LCD DC                -> display_lcd (display mipi_spi dc_pin)
+#   GPIO40  GP15 LCD RST               -> display_lcd (display mipi_spi reset_pin)
+# Not used yet: SD card (GP16-19 = GPIO42/41/1/2), SD_DET (GP22 = GPIO6), audio PWM L/R (GP26/27 = GPIO7/8),
+#   J703 (GP2-5, GP21, GP28 = GPIO13-16, 5, 9), mainboard PSRAM CS (GP20 = GPIO4).
+substitutions:
+  device: picocalc
+  name: PicoCalc
+  area: DEV
+  comment: ESP32-S3-Pico in a PicoCalc
+
+esphome:
+  name: mcu-${device}
+  friendly_name: ${name}
+  area: ${area}
+  comment: ${comment}
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: quad
+  speed: 80MHz
+
+external_components:
+  - source: github://randybb/esphome-components
+    components: [picocalc_keyboard]
+    refresh: 1h
+
+packages:
+  common: !include common/common.yaml
+  ipv6_only: !include common/ipv6_only.yaml
+  status_led: !include
+    file: common/status_led.yaml
+    vars:
+      light_id: rgb_led
+
+globals:
+  - id: lines  # what was typed, newest last
+    type: std::string
+  - id: typing  # the line being typed
+    type: std::string
+
+uart:
+  - id: uart_keyboard
+    tx_pin: GPIO33
+    rx_pin: GPIO34
+    baud_rate: 115200
+
+picocalc_keyboard:
+  id: keyboard
+  uart_id: uart_keyboard
+  battery_level:
+    id: keyboard_battery
+    name: Battery
+
+key_collector:
+  - id: input
+    source_id: keyboard
+    end_keys: "\r\n"
+    back_keys: "\b"
+    min_length: 1
+    on_progress:
+      - lambda: 'id(typing) = x;'
+      - component.update: display_lcd
+    on_result:
+      - lambda: |-
+          id(typing).clear();
+          id(lines) += x + "\n";
+          if (id(lines).size() > 2000)
+            id(lines).erase(0, id(lines).find('\n', id(lines).size() - 2000) + 1);
+      - component.update: display_lcd
+
+spi:
+  - id: spi_lcd
+    clk_pin: GPIO35
+    mosi_pin: GPIO36
+
+font:
+  # Tiny5 Mono bitmap, 6x9 cell: 53 columns, 35 rows on 320x320
+  - file: assets/fonts/Tiny5Mono.bdf
+    id: font_tiny
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+
+display:
+  # ST7365P, init sequence from Kefyros (port/lcdspi/lcdspi.c). mipi_spi adds MADCTL, COLMOD, INVON, SLPOUT, DISPON.
+  - platform: mipi_spi
+    id: display_lcd
+    spi_id: spi_lcd
+    model: CUSTOM
+    dimensions:
+      width: 320
+      height: 320
+    color_order: bgr
+    invert_colors: true
+    transform:
+      mirror_x: true  # Kefyros MADCTL 0x48 = MX | BGR
+      mirror_y: false
+      swap_xy: false
+    cs_pin: GPIO38
+    dc_pin: GPIO39
+    reset_pin: GPIO40
+    data_rate: 40MHz
+    init_sequence:
+      - [0xE0, 0x00, 0x03, 0x09, 0x08, 0x16, 0x0A, 0x3F, 0x78, 0x4C, 0x09, 0x0A, 0x08, 0x16, 0x1A, 0x0F]  # positive gamma
+      - [0xE1, 0x00, 0x16, 0x19, 0x03, 0x0F, 0x05, 0x32, 0x45, 0x46, 0x04, 0x0E, 0x0D, 0x35, 0x37, 0x0F]  # negative gamma
+      - [0xC0, 0x17, 0x15]  # power control 1
+      - [0xC1, 0x41]  # power control 2
+      - [0xC5, 0x00, 0x12, 0x80]  # VCOM
+      - [0xB0, 0x00]  # interface mode
+      - [0xB1, 0xA0]  # frame rate
+      - [0xB4, 0x02]  # inversion control
+      - [0xB6, 0x02, 0x02, 0x3B]  # display function
+      - [0xB7, 0xC6]  # entry mode
+      - [0xE9, 0x00]
+      - [0xF7, 0xA9, 0x51, 0x2C, 0x82]  # adjust control 3
+    update_interval: never
+    lambda: |-
+      auto green = Color(0, 255, 0);
+      it.fill(Color::BLACK);
+      float battery = id(keyboard_battery).state;
+      it.printf(0, 0, id(font_tiny), green, "%s  battery %s", "${name}",
+                std::isnan(battery) ? "?" : (std::to_string((int) battery) + "%").c_str());
+      // newest lines at the bottom, the line being typed last
+      const int rows = (it.get_height() - 9) / 9 - 1;
+      std::vector<std::string> shown;
+      size_t end = id(lines).size();
+      while (end > 0 && (int) shown.size() < rows) {
+        size_t start = id(lines).rfind('\n', end - 2);
+        start = start == std::string::npos ? 0 : start + 1;
+        shown.insert(shown.begin(), id(lines).substr(start, end - start - 1));
+        end = start;
+      }
+      int y = 9;
+      for (auto &line : shown) {
+        it.print(0, y, id(font_tiny), green, line.c_str());
+        y += 9;
+      }
+      it.printf(0, y, id(font_tiny), green, "> %s_", id(typing).c_str());
+
+interval:
+  - interval: 60s  # battery
+    then:
+      - component.update: display_lcd
+
+light:
+  # also the status light (common/status_led.yaml): back to its previous state when all is fine
+  - platform: esp32_rmt_led_strip
+    id: rgb_led
+    name: RGB LED
+    pin: GPIO21
+    num_leds: 1
+    chipset: ws2812
+    rgb_order: GRB
+    restore_mode: ALWAYS_OFF
+
+number:
+  - platform: template
+    name: Display backlight
+    icon: mdi:brightness-6
+    min_value: 0
+    max_value: 9
+    step: 1
+    initial_value: 5
+    restore_value: true
+    optimistic: true
+    set_action:
+      - lambda: 'id(keyboard).write_register(picocalc_keyboard::REG_BKL, x);'
+  - platform: template
+    name: Keyboard backlight
+    icon: mdi:keyboard
+    min_value: 0
+    max_value: 3
+    step: 1
+    initial_value: 1
+    restore_value: true
+    optimistic: true
+    set_action:
+      - lambda: 'id(keyboard).write_register(picocalc_keyboard::REG_BK2, x);'
