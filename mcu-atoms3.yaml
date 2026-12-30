@@ -73,15 +73,15 @@ esp32:
     type: esp-idf
 
 external_components:
+  # esp32_can on the TWAI node driver (testing esphome#24347)
+  - source: github://pr#24347
+    components: [esp32_can]
+    refresh: 1h
   - source: github://mrk-its/esphome-canopen@canopen_entities
     components: [canopen_entities]
     refresh: 1h
   - source: github://randybb/esphome-components
     components: [m5stack_keyboard]
-    refresh: 1h
-  # TEMP: esphome#23831 (OTA over CANopen, CiA 302-3); drop once merged
-  - source: github://pr#23831
-    components: [canopen]
     refresh: 1h
 
 packages:

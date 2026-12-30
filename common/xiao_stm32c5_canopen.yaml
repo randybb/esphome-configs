@@ -173,7 +173,7 @@ canopen_entities:
     level: INFO
 
 ota:
-  - platform: canopen_entities
+  - platform: canopen
     canopen_id: can_gate
     # the XIAO's board layout has slot0 one sector larger than slot1 (swap-move); with the fork's default
     # (offset) MCUboot finds the slots incompatible and never installs the update

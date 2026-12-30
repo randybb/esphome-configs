@@ -1,0 +1,11 @@
+---
+# Classic ESP32 with CAN: IDF v6.1.1 esp_hal_twai + espressif/esp-idf#19422
+# (TX done reported twice by the lost-TX-interrupt workaround, asserts in the TWAI ISR
+# under heavy two-way traffic, e.g. CANopen OTA). Drop once the fix is in IDF.
+esp32:
+  framework:
+    components:
+      - name: esp_hal_twai
+        source: https://github.com/randybb/esp-idf-overrides.git
+        ref: idf-v6.1.1-twai-19422
+        path: esp_hal_twai

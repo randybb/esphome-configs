@@ -81,7 +81,7 @@ canopen_entities:
       size: 4
 
 ota:
-  - platform: canopen_entities
+  - platform: canopen
     canopen_id: can_gate
 
 # confirms the new image after a good boot, else the bootloader rolls back

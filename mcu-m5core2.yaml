@@ -89,6 +89,7 @@ psram:
 
 packages:
   common: !include common/common.yaml
+  twai_fix: !include common/esp32_twai_fix.yaml
   ipv6_only: !include common/ipv6_only.yaml
   status_led: !include
     file: common/status_led.yaml
@@ -96,8 +97,15 @@ packages:
       light_id: faces_leds
 
 external_components:
+  # esp32_can on the TWAI node driver (testing esphome#24347)
+  - source: github://pr#24347
+    components: [esp32_can]
+    refresh: 1h
   - source: github://m5stack/esphome-yaml
     components: [axp192]
+    refresh: 1h
+  - source: github://mrk-its/esphome-canopen@canopen_entities
+    components: [canopen_entities]
     refresh: 1h
   - source: github://randybb/esphome-components
     components: [m5stack_keyboard, m5stack_st7789v2, meshtastic, mlx90640]
@@ -149,11 +157,22 @@ canbus:
     tx_pin: 33
     can_id: 5
     bit_rate: 500kbps
+    # IDF default is 5 frames; an SDO block (16 segments in ~8 ms) overflows it (OTA over CAN)
+    rx_queue_len: 32
 
 canopen:
   - id: can_open
     canbus_id: can_bus
     node_id: 5
+
+# no entities: only for the ESPHome identity and the version string can2mqtt's firmware scanner looks for
+canopen_entities:
+  canopen_id: can_open
+
+# OTA over CAN too (esphome#23831), next to the Wi-Fi one from common
+ota:
+  - platform: canopen
+    canopen_id: can_open
 
 i2c:
   - id: i2c_main

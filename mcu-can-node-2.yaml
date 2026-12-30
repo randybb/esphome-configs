@@ -5,8 +5,8 @@
 #   GPIO17                             -> i2c (i2c sda)
 #   GPIO18                             -> i2c (i2c scl)
 #   GPIO19                             -> as3935_i2c (as3935_i2c irq_pin)
-#   GPIO22                             -> can_bus (canbus esp32_can rx_pin)
-#   GPIO23                             -> can_bus (canbus esp32_can tx_pin)
+#   GPIO32                             -> can_bus (canbus esp32_can rx_pin)
+#   GPIO33                             -> can_bus (canbus esp32_can tx_pin)
 # I2C:
 #   0x03  as3935_i2c (as3935_i2c)
 substitutions:
@@ -28,12 +28,17 @@ esp32:
     type: esp-idf
 
 external_components:
+  # esp32_can on the TWAI node driver (testing esphome#24347)
+  - source: github://pr#24347
+    components: [esp32_can]
+    refresh: 1h
   - source: github://mrk-its/esphome-canopen@canopen_entities
     components: [canopen_entities]
     refresh: 1h
 
 packages:
   common: !include common/common.yaml
+  twai_fix: !include common/esp32_twai_fix.yaml
 
 logger:
   logs:
@@ -43,8 +48,8 @@ logger:
 canbus:
   - platform: esp32_can
     id: can_bus
-    rx_pin: 22
-    tx_pin: 23
+    rx_pin: 32
+    tx_pin: 33
     can_id: 2
     bit_rate: 500kbps
     # IDF default is 5 frames; an SDO block (16 segments in ~8 ms) overflowed it (EMCY 0x8110, partial block acks)
@@ -54,6 +59,11 @@ canopen:
   id: can_open
   canbus_id: can_bus
   node_id: 2
+
+# OTA over CAN too (esphome#23831), next to the Wi-Fi one from common
+ota:
+  - platform: canopen
+    canopen_id: can_open
 
 canopen_entities:
   entities:

@@ -39,7 +39,7 @@ external_components:
   - source: github://randybb/esphome-its-g5@car
     components: [its_g5_receiver]
     refresh: 1h
-  # OTA over CAN (canopen_entities' ota platform); the canopen hub comes with ESPHome dev, as on mcu-can-node-1
+  # entities over CAN; the canopen hub and its OTA (esphome#23831) come with ESPHome dev
   - source: github://mrk-its/esphome-canopen@canopen_entities
     components: [canopen_entities]
     refresh: 1d
@@ -101,7 +101,7 @@ canopen_entities:
       tpdo: 1
 
 ota:
-  - platform: canopen_entities
+  - platform: canopen
     canopen_id: can_gate
 
 # confirms the new image after a good boot, else the bootloader rolls back

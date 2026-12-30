@@ -57,6 +57,10 @@ esp32:
     type: esp-idf
 
 external_components:
+  # esp32_can on the TWAI node driver (testing esphome#24347)
+  - source: github://pr#24347
+    components: [esp32_can]
+    refresh: 1h
   - source: github://m5stack/esphome-yaml
     components: [axp192]
     refresh: 1h
@@ -69,6 +73,7 @@ external_components:
 
 packages:
   common: !include common/common.yaml
+  twai_fix: !include common/esp32_twai_fix.yaml
   ipv6_only: !include common/ipv6_only.yaml
 
 i2c:
@@ -119,7 +124,6 @@ canbus:
     rx_pin: 32
     can_id: 4
     bit_rate: 500kbps
-    mode: LISTENONLY  # TEMP: the node does not see the bus on RX (GPIO32), keep it off the bus
     # IDF default is 5 frames; an SDO block (16 segments in ~8 ms) overflowed it (EMCY 0x8110, partial block acks)
     rx_queue_len: 32
 
@@ -127,6 +131,11 @@ canopen:
   - id: can_open
     canbus_id: can_bus
     node_id: 4
+
+# OTA over CAN too (esphome#23831), next to the Wi-Fi one from common
+ota:
+  - platform: canopen
+    canopen_id: can_open
 
 # CardKB sends only the press: a consumer reacts to a change of key_count and reads the key from key_code (same
 # frame), or watches key_event alone (count % 255 << 8 | key). Joystick -512..511 as UINT16 = value + 512.
